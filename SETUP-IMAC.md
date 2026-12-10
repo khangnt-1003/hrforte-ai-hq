@@ -32,15 +32,21 @@ brew install gh
 gh auth login
 # -> Chọn GitHub.com -> HTTPS -> Login with a web browser
 
-# 3. Cài Claude Code CLI và đăng nhập bằng gói Claude subscription
+# 3. Cài Antigravity CLI (agy) và đăng nhập tài khoản Google
+curl -fsSL https://antigravity.google/cli/install.sh | bash
+# (Hoặc: brew install --cask antigravity-cli)
+agy
+# -> Đăng nhập Google Sign-In theo hướng dẫn trên màn hình, sau đó bấm Ctrl+D Ctrl+D để thoát
+
+# 4. Cài Claude Code CLI và đăng nhập bằng gói Claude subscription
 curl -fsSL https://claude.ai/install.sh | bash
 claude login
 
-# 4. Cài OpenAI Codex CLI và đăng nhập bằng gói ChatGPT Plus/Pro
+# 5. Cài OpenAI Codex CLI và đăng nhập bằng gói ChatGPT Plus/Pro
 npm install -g @openai/codex
 codex login
 
-# 5. Mở Antigravity IDE trên iMac:
+# 6. Mở Antigravity IDE trên iMac (nếu dùng thêm giao diện IDE + Browser QA):
 #    - Đăng nhập tài khoản Google của anh
 #    - Cài thêm plugin ClickUp từ Plugins Manager nếu muốn đọc task ClickUp trực tiếp
 ```
@@ -55,7 +61,7 @@ codex login
 cd ~/Projects/Zigvy
 
 # 1. Clone repo private _ai-hq
-git clone https://github.com/<USERNAME_CUA_ANH>/hrforte-ai-hq.git _ai-hq
+git clone https://github.com/khangnt-1003/hrforte-ai-hq.git _ai-hq
 
 # 2. Cấp quyền chạy và chạy bootstrap
 chmod +x _ai-hq/scripts/*.sh
@@ -97,17 +103,17 @@ source ~/.zshrc
 # Bước 1: Tạo thư mục Blackboard cho task ClickUp mới
 council init --task-id CU-86eq12345 --title "Fix payroll OT" --mode feature --repos hr-leave-module,hrf-back-dnc
 
-# Bước 2: Mở Antigravity IDE -> gửi link/nội dung task ClickUp và bảo:
-# "Chạy quy trình /council cho task CU-86eq12345"
-# -> Antigravity sẽ tự điền 00-brief.md & 01-research.md
+# Bước 2: Điền 00-brief.md -> Chạy `agy` đọc đồng thời các repo & tự tạo 01-research.md + blast-radius
+council research --task-id CU-86eq12345
 
-# Bước 3: Chạy Council Debate (Claude đề xuất thiết kế -> Codex phản biện tìm lỗi)
+# Bước 3: Chạy Council Debate đủ 3 model:
+#   Claude (Round 1 Proposal) -> Codex (Round 1 Critique) -> agy (Round 2 Synthesis + tự sinh 03-plan.md)
 council debate --task-id CU-86eq12345
 # -> [HUMAN GATE #1]: Anh đọc và duyệt 03-plan.md trước khi AI sửa code
 
 # Bước 4: Triển khai & Verify (Build + Lint + Test + Browser QA)
 
-# Bước 5: Chạy Cross-Model Adversarial Review (gửi diff sang model khác kiểm tra độc lập)
+# Bước 5: Chạy Cross-Model Adversarial Review (chéo 3 chiều: author claude -> codex + agy review)
 council review --task-id CU-86eq12345 --author claude
 # -> [HUMAN GATE #2]: Anh duyệt 05-review.md & 06-release.md
 # -> Commit -> Push -> Deploy (dev -> mia -> map-stag) -> Mở PR vào develop bằng `gh pr create`

@@ -29,6 +29,7 @@ Write-Host "1. Checking installed CLIs..." -ForegroundColor Yellow
 $clis = @(
   @{ Name = 'git';    Install = 'winget install --id Git.Git' },
   @{ Name = 'node';   Install = 'winget install --id OpenJS.NodeJS.LTS' },
+  @{ Name = 'agy';    Install = 'irm https://antigravity.google/cli/install.ps1 | iex ; agy' },
   @{ Name = 'claude'; Install = 'irm https://claude.ai/install.ps1 | iex ; claude login' },
   @{ Name = 'codex';  Install = 'npm install -g @openai/codex ; codex login' },
   @{ Name = 'gh';     Install = 'winget install --id GitHub.cli ; gh auth login' }

@@ -17,33 +17,40 @@ Trung tâm điều phối nhóm AI đa-subscription (**Antigravity + Claude Code
 ## 2. Cài đặt 1 lần trên Windows
 
 ```powershell
-# 1. Cài OpenAI Codex CLI (dùng tài khoản ChatGPT Plus/Pro)
+# 1. Cài Antigravity CLI (agy) và đăng nhập tài khoản Google
+irm https://antigravity.google/cli/install.ps1 | iex
+agy
+
+# 2. Cài OpenAI Codex CLI (dùng tài khoản ChatGPT Plus/Pro)
 npm install -g @openai/codex
 codex login
 
-# 2. Cài GitHub CLI để tạo PR vào develop
+# 3. Cài GitHub CLI để tạo PR vào develop
 winget install --id GitHub.cli
 gh auth login
 
-# 3. Đồng bộ Core Skills sang toàn bộ 4 repo + sửa Windows junction cho .claude/skills
-powershell -ExecutionPolicy Bypass -File e:\Zigvy\_ai-hq\scripts\sync-skills.ps1
+# 4. Đồng bộ Core Skills sang toàn bộ 4 repo (ẩn sạch khỏi git status repo công ty)
+powershell -ExecutionPolicy Bypass -File e:\Zigvy\_ai-hq\scripts\bootstrap-machine.ps1
 ```
 
-## 3. Vận hành hằng ngày với `council.ps1`
+## 3. Vận hành hằng ngày với `council.ps1` (hoặc `council.sh` trên iMac)
 
 ```powershell
 # 1. Khởi tạo thư mục Blackboard cho task ClickUp (feature hoặc hotfix)
 powershell -ExecutionPolicy Bypass -File e:\Zigvy\_ai-hq\scripts\council.ps1 init -TaskId CU-86eq12345 -Title "Fix OT calculation" -Mode feature -Repos hr-leave-module,hrf-back-dnc
 
-# 2. Sau khi Lead điền 00-brief.md & 01-research.md -> Chạy Council Debate (Claude đề xuất -> Codex phản biện)
+# 2. Điền 00-brief.md -> Dùng agy đọc đa repo & tự tạo 01-research.md + blast-radius
+powershell -ExecutionPolicy Bypass -File e:\Zigvy\_ai-hq\scripts\council.ps1 research -TaskId CU-86eq12345
+
+# 3. Chạy Council Debate đủ 3 model (Claude Proposal -> Codex Critique -> agy Synthesis + 03-plan.md)
 powershell -ExecutionPolicy Bypass -File e:\Zigvy\_ai-hq\scripts\council.ps1 debate -TaskId CU-86eq12345
 
-# 3. [HUMAN GATE #1] Bạn duyệt 03-plan.md -> Triển khai song song theo từng repo (hoặc worktree)
+# 4. [HUMAN GATE #1] Bạn duyệt 03-plan.md -> Triển khai song song theo từng repo (hoặc worktree)
 
-# 4. Sau khi implement + verify pass -> Chạy Cross-Model Adversarial Review (xuất diff + gửi chéo model)
+# 5. Sau khi implement + verify pass -> Chạy Cross-Model Review 3 chiều (author claude -> codex + agy review)
 powershell -ExecutionPolicy Bypass -File e:\Zigvy\_ai-hq\scripts\council.ps1 review -TaskId CU-86eq12345 -Author claude
 
-# 5. [HUMAN GATE #2] Bạn duyệt 05-review.md -> Commit, Push, Deploy (dev -> mia -> map-stag) & PR vào develop
+# 6. [HUMAN GATE #2] Bạn duyệt 05-review.md -> Commit, Push, Deploy (dev -> mia -> map-stag) & PR vào develop
 
 # Xem trạng thái tất cả tasks đang mở
 powershell -ExecutionPolicy Bypass -File e:\Zigvy\_ai-hq\scripts\council.ps1 status

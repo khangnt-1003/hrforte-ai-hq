@@ -27,6 +27,7 @@ check_cli() {
 check_cli "git"     "xcode-select --install"
 check_cli "node"    "brew install node@22"
 check_cli "python3" "brew install python"
+check_cli "agy"     "curl -fsSL https://antigravity.google/cli/install.sh | bash && agy"
 check_cli "claude"  "curl -fsSL https://claude.ai/install.sh | bash && claude login"
 check_cli "codex"   "npm install -g @openai/codex && codex login"
 check_cli "gh"      "brew install gh && gh auth login"
