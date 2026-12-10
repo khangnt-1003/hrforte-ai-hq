@@ -1,0 +1,9 @@
+# Ignore live ClickUp task records, diffs, and prompts by default
+# (Protects company specs/diffs if syncing _ai-hq via a personal private git repo)
+tasks/*
+!tasks/.gitkeep
+
+# Temp & OS files
+*.log
+.DS_Store
+Thumbs.db
