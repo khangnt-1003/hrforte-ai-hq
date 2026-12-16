@@ -17,8 +17,10 @@ it reads the state and prints the one next step, so you never guess the stage.
    `council approve` always asks the user. Approvals are tied to a sha256: editing the plan or the code
    afterwards makes them STALE. At push time the guard fingerprints the commit being pushed, so commit exactly
    the reviewed working tree. `--dry-run` output never counts as evidence for Gate #2.
-2. **Every `git commit`, `git push`, deploy merge and `gh pr create` is run by Claude Code and confirmed by the
-   user**, one by one, even after Gate #2. The guard hook asks; Codex/Antigravity cannot run them (hand off).
+2. **Shipping after Gate #2 is autonomous** (`config/repos.json` "autonomy"): Claude Code commits, pushes the
+   release branch, deploys to `deployment/{dev,mia,map-stag}` and opens the PR without asking, because the user
+   approved that exact code at Gate #2. The guard still asks for AI-resolved merge conflicts, force push, PR merge,
+   and refuses anything that does not match the approved code. Report every commit/push/deploy afterwards.
 3. The author of the code never reviews it alone: `council review --author <you>` picks other models.
 4. Deploy is one-way: release branch -> `deployment/{dev,mia,map-stag}`. Never the reverse. End on the release branch.
 
@@ -47,9 +49,13 @@ it reads the state and prints the one next step, so you never guess the stage.
 5. `council verify` (non-mutating checks from `config/repos.json`, results appended to `04-impl-log.md`)
    plus browser QA for `hrforte-web-app` UI changes.
 6. `council review --author <claude|codex|agy>` -> `05-review.md` + `findings.json`. Fix every CRITICAL,
-   `council triage --id R1-2 --status fixed`, verify and review again.
+   `council triage --id R1-2 --status fixed`, verify and review again (a CRITICAL marked fixed on unchanged
+   code keeps Gate #2 closed; dismissing a CRITICAL needs `--note` with evidence). Round 2+ reviewers see the
+   earlier findings, so triaged ones are not re-reported. Wrong lane or a repo was missing:
+   `council update -t <ID> --lane L --add-repo <repo> --branch <repo>=<branch>`.
 7. **Stop at Gate #2.** Show `04-impl-log.md`, `05-review.md`, `06-release.md`. After the user approves:
-   commit -> push -> deploy (the repo's `deploy` skill) -> PR to `develop`; each step asks the user.
+   commit -> push -> deploy (the repo's `deploy` skill) -> PR to `develop`, without further prompts.
+   Text you write for `hrforte-web-app` (commit, PR, ClickUp, comments, `en-US.json`) uses no em/en dash.
 8. Fill `07-retro.md` (lessons to promote into skills), then `council close`.
 
 ## Models, quota and measurement
@@ -60,7 +66,11 @@ it reads the state and prints the one next step, so you never guess the stage.
 - `council metrics --days 30`: tasks, reviewer precision, model failures/quota, skill usage per tool, guard
   decisions, plus suggestions. Triage every finding so the precision numbers mean something.
 
-## Working with feature-spec-to-code (hr-leave-module, hrforte-web-app)
-If the feature already has a `feature-spec-to-code` folder with `state.json`, **that skill owns the phases and
-gates**. Do not create a second council task for the same work. Use council only as an extra opinion:
-`council debate` before its Gate 2, or `council review` as an extra cross-model reviewer.
+## Working with the repos' own spec workflows
+- `hrforte-web-app`: `feature-spec-to-code` (its resume file is `<features_dir>/<slug>/context.md`, decisions in
+  `decisions.md`). If the feature has one, **that skill owns the phases and gates**.
+- `hr-leave-module`: GitHub Spec Kit (`specs/NNN-<slug>/`, `/speckit-specify` -> `-plan` -> `-tasks` -> `-implement`)
+  plus `hrf-review`. If a spec folder exists, Spec Kit owns spec/plan/tasks.
+In both cases do not create a second council task for the same work. Use council only as an extra opinion:
+`council debate` on the plan, or `council review` as an extra cross-model reviewer (it runs `hrf-review`'s
+detector for hr-leave-module and gives its output to the reviewers).

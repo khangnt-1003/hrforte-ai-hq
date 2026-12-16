@@ -15,8 +15,9 @@ ASP.NET Core 6 monolith powering HRForte core HRM, statutory payroll for 12 coun
 - `HRForte.Service2` — Company-agnostic core HRM services + `OctoPro` services.
 - `HRForte.Infra2` — `Constants.cs`, shared helpers, AES encryption utilities.
 - `HRForte.Service.{Country}` — country `Payroll/PayrollRunner{CC}2.cs` (or `PayrollRunner{CC}.cs` for BR/CR/EC/HK/ID/TW/TH) + statutory calculators. `_Excluded/` folders hold legacy runners that are not compiled.
-- `HRForte.Service.{Country}.Tests`, `HRForte.Service2.Tests`, `HRForte.Tests` — xUnit. Vietnam, Singapore, Cambodia and Generic have no test project.
+- `HRForte.Service.{Country}.Tests`, `HRForte.Service2.Tests`, `HRForte.Tests` — xUnit. Vietnam, Cambodia and Generic have no test project.
 - `HRForte.Service.Generic` — Cross-country payroll services.
+- `HRForte.Worker` — background worker (`PayrollComputeWorker`, `CompanyDataCloneWorker`, own `Dockerfile`); `HRForte.Service.Bootstrap` — `PayrollComputeRegistration` (DI wiring of the country payroll services for the worker). Both are covered by `HRForte.Tests`.
 - `HRForte.TimetecCloud` / `HRForte.TimetecCore` — Timetec integration.
 - `HRForte.DbTool` — CLI tool for PostgreSQL DB migrations.
 - **Ignore legacy:** `HRForte.EF`, `HRForte.ApiEx` (`netcoreapp2.1`).

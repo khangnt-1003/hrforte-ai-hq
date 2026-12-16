@@ -21,7 +21,7 @@ metadata:
 - `hr-leave-module`, `time-tracker-api`: Jest specs next to the code (`*.spec.ts`); run related ones with
   `council verify` (uses `jest --findRelatedTests`).
 - `hrf-back-dnc`: xUnit projects `HRForte.Service.{Brazil,CostaRica,Ecuador,Hongkong,Indonesia,Malaysia,Philippines,
-  Taiwan,Thailand}.Tests`, `HRForte.Service2.Tests`, `HRForte.Tests`. Vietnam, Singapore, Cambodia and Generic have
+  Singapore,Taiwan,Thailand}.Tests`, `HRForte.Service2.Tests`, `HRForte.Tests`. Vietnam, Cambodia and Generic have
   **no test project**: characterize in the closest project or add one (ask the user first: it changes the solution).
 - `hrforte-web-app`: Jest (`jest.config.js`, e.g. `src/modules/e-smart-time-new/__tests__`) for logic, Playwright
   (`e2e/`, `npm run e2e:<project>`) for flows. UI-only changes still need a live browser check.

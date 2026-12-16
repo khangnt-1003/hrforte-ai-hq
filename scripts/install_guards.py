@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
 """Install (or remove) the _ai-hq safety guards for all three AI tools on this machine.
 
-Policy: ONLY Claude Code runs git commit / push / merge / rebase / PR, because only Claude Code has the guard
-hook that asks the user before each one. Codex and Antigravity (agy) write and review code, then hand off.
+Policy (the user's decision, 2026-12-16):
+- Claude Code ships routine work itself (commit, push of feature/release branches, PR, deploy to
+  deployment/dev|mia|map-stag); its guard hook asks the user only for risky deploys and dangerous commands.
+- Antigravity (agy) may commit, push and deploy to dev/mia/map-stag when the user allows it in the agy session
+  (agy's own permission prompt). It may never push to protected branches, force push, rewrite or delete history.
+- Codex writes and reviews code, then hands off to Claude Code: shipping commands are forbidden in its CLI.
 
 Claude Code  ~/.claude/settings.json            PreToolUse(Bash) + SessionStart hooks -> hooks/guard.py,
-                                                 permissions.deny for reading .env / *.pem files
-Codex CLI    ~/.codex/rules/ai-hq.rules          execpolicy: git commit/push/merge/rebase/... and gh pr are
+                                                 permissions.deny for reading .env / *.env / *.pem / key files
+Codex CLI    ~/.codex/rules/ai-hq.rules          execpolicy: commit/push/merge/rebase/deploy.sh/PR/gates are
                                                  "forbidden" (the CLI refuses them, whatever the model wants)
              ~/.codex/AGENTS.md                  house rules block (why + what to do instead)
-Antigravity  ~/.gemini/antigravity-cli/settings.json  permissions.deny for the same commands
+Antigravity  ~/.gemini/antigravity-cli/settings.json  permissions.deny: protected pushes, force push, history
+                                                 rewrites, destructive git, PR merge, gate approvals
              ~/.gemini/GEMINI.md                 house rules block
              ~/.gemini/config/config.json        cleanup: legacy "unsandboxed(...)" grants -> "command(...)"
 
@@ -36,30 +41,70 @@ MARK = "_ai-hq/hooks/guard.py"
 BEGIN, END = "<!-- ai-hq:begin -->", "<!-- ai-hq:end -->"
 DENY_READ = ["Read(**/.env)", "Read(**/.env.local)", "Read(**/.env.dev)", "Read(**/.env.mia)",
              "Read(**/.env.map)", "Read(**/.env.eva)", "Read(**/.env.new-mia)", "Read(**/.env.docker)",
-             "Read(**/.env.production)", "Read(**/.env.staging)", "Read(**/*.pem)"]
-# Commands only Claude Code may run (it asks the user first). Shared by the Codex and agy guards.
+             "Read(**/.env.production)", "Read(**/.env.staging)", "Read(**/*.env)", "Read(**/*.pem)",
+             "Read(**/*.key)", "Read(**/*.p12)", "Read(**/*.pfx)"]
+DEPLOY_SH = [".agents/skills/deploy/deploy.sh", "./.agents/skills/deploy/deploy.sh"]
+COUNCIL = ["scripts/council.sh", "./scripts/council.sh", "../_ai-hq/scripts/council.sh", "council"]
+GATES = ["approve", "confirm-brief"]
+# Codex: everything that ships code or approves a gate. Claude Code does those (its guard asks when risky).
 HANDOFF_ONLY = [
     ["git", "commit"], ["git", "push"], ["git", "merge"], ["git", "rebase"], ["git", "cherry-pick"],
-    ["git", "reset", "--hard"], ["git", "branch", "-D"], ["gh", "pr", "create"], ["gh", "pr", "merge"],
+    ["git", "reset", "--hard"], ["git", "branch", "-D"], ["git", "clean"], ["git", "stash", ["drop", "clear"]],
+    ["gh", "pr", ["create", "merge", "close"]],
+    *[[s, ["commit", "merge", "push", "resolve-done"]] for s in DEPLOY_SH],
+    *[["bash", s, ["commit", "merge", "push", "resolve-done"]] for s in DEPLOY_SH],
+    *[[c, GATES] for c in COUNCIL],
+    ["python3", ["scripts/council.py", "../_ai-hq/scripts/council.py"], GATES],
 ]
-AGY_DENY = [f"command({' '.join(c)})" for c in HANDOFF_ONLY]
+# agy: may commit / push / deploy when the user allows it in the agy session (agy asks for every command that is
+# not allowed). Never: protected branches, force push, history rewrites, destructive git, PR merge, gates.
+AGY_DENY = [f"command({c})" for c in (
+    "git push origin develop", "git push origin main", "git push origin master", "git push origin production",
+    "git push --force", "git push -f", "git push --force-with-lease", "git push --mirror", "git push --all",
+    "git push --delete", "git rebase", "git reset --hard", "git branch -D", "git clean", "git stash drop",
+    "git stash clear", "git filter-branch", "git update-ref", "gh pr merge", "gh pr close",
+    "./scripts/council.sh approve", "../_ai-hq/scripts/council.sh approve",
+    "./scripts/council.sh confirm-brief", "../_ai-hq/scripts/council.sh confirm-brief",
+)]
+# Entries earlier versions wrote; removed on install/uninstall so a policy change really takes effect.
+AGY_LEGACY = [f"command({c})" for c in (
+    "git commit", "git push", "git merge", "git rebase", "git cherry-pick", "git reset --hard", "git branch -D",
+    "gh pr create", "gh pr merge")]
 
-RULES = f"""{BEGIN}
-## HRForte house rules (managed by _ai-hq; edit scripts/install_guards.py, not this block)
-- You do NOT run `git commit`, `git push`, `git merge`, `git rebase`, `git cherry-pick`, `gh pr create/merge`,
-  or any deploy (merge into `deployment/dev|mia|map-stag`). Only Claude Code does those, because it asks the
-  user before each one. When your work is ready: list the changed files, the verify results, and the exact
-  commit message you suggest, then say "Ready for Claude Code to commit/push/deploy". Stop there.
-  (These commands are also blocked by the tool's own permission rules.)
-- Deploy is one-way: release branch -> `deployment/*`. NEVER merge, pull or rebase a `deployment/*` branch into
+COMMON_RULES = """- Deploy is one-way: release branch -> `deployment/*`. NEVER merge, pull or rebase a `deployment/*` branch into
   another branch. Never push directly to develop, main, master or production.
 - Never open or print `.env`, `.env.*`, `*.pem` or decrypted connection strings.
 - Never run migrations, seeds or destructive SQL against shared, staging or production databases.
 - Evidence before claims: run the real check and report the exit code; cite file:line.
 - For HRForte tasks, `council next --task-id <ID>` (in _ai-hq/scripts) tells you the current stage and gate.
-{END}
+- Council gates (`council approve`, `council confirm-brief`) are the user's decisions: never run them.
 """
-CODEX_RULES_HEADER = "# Managed by _ai-hq (scripts/install_guards.py). Only Claude Code commits/pushes/deploys.\n"
+
+CODEX_SHIP = """- You do NOT run `git commit`, `git push`, `git merge`, `git rebase`, `git cherry-pick`, `gh pr ...`, the deploy
+  script (`.agents/skills/deploy/deploy.sh commit|merge|push`) or any deploy. Claude Code ships the work (its guard
+  asks the user when a change is risky). When your work is ready: list the changed files, the verify results and
+  the commit message you suggest, then say "Ready for Claude Code to commit/push/deploy". Stop there.
+  (These commands are also blocked by Codex's own rules file.)
+"""
+
+AGY_SHIP = """- You MAY commit, push the feature/release branch and deploy to `deployment/dev|mia|map-stag` (repo `deploy`
+  skill) when the user allowed it in this session (the CLI asks the user for each command). Before a deploy merge,
+  run `../_ai-hq/scripts/council.sh risk --path .` : exit 3 = the change can alter existing behaviour, so STOP,
+  show the reasons and get an explicit "yes" from the user first. Merge conflicts you resolved: show them and ask.
+- Never push to develop/main/master/production, never force push, rebase, reset --hard, delete branches, merge
+  PRs or deploy to any other environment. Report every commit/push/deploy you made in your summary.
+"""
+
+
+def rules_text(tool: str) -> str:
+    ship = AGY_SHIP if tool == "agy" else CODEX_SHIP
+    return (f"{BEGIN}\n## HRForte house rules (managed by _ai-hq; edit scripts/install_guards.py, not this block)\n"
+            f"{ship}{COMMON_RULES}{END}\n")
+
+
+RULES = rules_text("codex")  # kept for callers that expect one block
+
+CODEX_RULES_HEADER = "# Managed by _ai-hq (scripts/install_guards.py). Codex hands shipping off to Claude Code.\n"
 
 
 # --------------------------------------------------------------------------- file helpers
@@ -157,13 +202,13 @@ def claude(uninstall: bool, dry: bool) -> str:
     return status(save(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n", dry), uninstall, path)
 
 
-def rules_block(path: Path, uninstall: bool, dry: bool) -> str:
+def rules_block(path: Path, uninstall: bool, dry: bool, tool: str = "codex") -> str:
     text = hq.read(path)
     if BEGIN in text and END in text:
         pre, rest = text.split(BEGIN, 1)
         text = pre.rstrip("\n") + ("\n" if pre.strip() else "") + rest.split(END, 1)[1].lstrip("\n")
     if not uninstall:
-        text = (text.rstrip("\n") + "\n\n" if text.strip() else "") + RULES
+        text = (text.rstrip("\n") + "\n\n" if text.strip() else "") + rules_text(tool)
     if uninstall and not path.exists():
         return f"nothing to remove: {path}"
     return status(save(path, text, dry), uninstall, path)
@@ -172,9 +217,10 @@ def rules_block(path: Path, uninstall: bool, dry: bool) -> str:
 def codex_rules_text() -> str:
     lines = [CODEX_RULES_HEADER]
     for cmd in HANDOFF_ONLY:
+        shown = " ".join(c if isinstance(c, str) else "|".join(c) for c in cmd)
         lines.append(f"prefix_rule(pattern={json.dumps(cmd)}, decision=\"forbidden\", "
-                     f"justification=\"_ai-hq: only Claude Code runs `{' '.join(cmd)}` (it asks the user first). "
-                     "Hand off instead.\")")
+                     f"justification=\"_ai-hq: Codex hands `{shown}` off to Claude Code (its guard asks the user "
+                     "when risky).\")")
     return "\n".join(lines) + "\n"
 
 
@@ -195,7 +241,7 @@ def agy_policy(uninstall: bool, dry: bool) -> str:
         return "skipped (Antigravity CLI not set up on this machine)"
     data = load_json(path)
     perms = data.setdefault("permissions", {})
-    deny = [d for d in perms.get("deny", []) if d not in AGY_DENY]
+    deny = [d for d in perms.get("deny", []) if d not in AGY_DENY and d not in AGY_LEGACY]
     perms["deny"] = deny if uninstall else deny + AGY_DENY
     if not perms["deny"]:
         perms.pop("deny")
@@ -234,7 +280,7 @@ def main(argv: list[str] | None = None) -> int:
         ("Codex         policy", lambda: codex_policy(a.uninstall, a.dry_run)),
         ("Codex         rules", lambda: rules_block(Path.home() / ".codex" / "AGENTS.md", a.uninstall, a.dry_run)),
         ("Antigravity   policy", lambda: agy_policy(a.uninstall, a.dry_run)),
-        ("Antigravity   rules", lambda: rules_block(Path.home() / ".gemini" / "GEMINI.md", a.uninstall, a.dry_run)),
+        ("Antigravity   rules", lambda: rules_block(Path.home() / ".gemini" / "GEMINI.md", a.uninstall, a.dry_run, "agy")),
     ]
     if not a.uninstall:
         steps.append(("Antigravity   cleanup", lambda: agy_legacy_cleanup(a.dry_run)))

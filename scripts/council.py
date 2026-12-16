@@ -27,6 +27,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 import time
 from pathlib import Path
 
@@ -79,6 +80,8 @@ def access_block(task: hq.Task) -> str:
     lines += [
         f"- Task blackboard (read-only for you): {task.dir}",
         "",
+        "Before proposing or reviewing anything, read each repo's AGENTS.md (and CLAUDE.md if present): "
+        "they hold the repo's mandatory invariants (e.g. API backward compatibility, repository ownership).",
         "How to understand a flow: entrypoint (controller / queue consumer / cron / UI page) -> service -> "
         "repository or query -> side effects (DB tables, cache keys, queues, webhooks, other repos). "
         "Cite `file:line` for every claim. If a repo ships a native skill for the topic (e.g. project-context, "
@@ -210,6 +213,22 @@ def fetch_clickup(ref: str) -> dict:
             "description": data.get("markdown_description") or data.get("description") or ""}
 
 
+def parse_branches(spec: str | None, repos: list[str]) -> dict[str, str]:
+    """`feat/x` (same in every repo) or `hr-leave-module=feat/a,hrforte-web-app=feat/b`."""
+    if not spec:
+        return {}
+    if "=" not in spec:
+        return {r: spec for r in repos}
+    out = {}
+    for part in spec.split(","):
+        repo, _, branch = part.partition("=")
+        repo, branch = repo.strip(), branch.strip()
+        if repo not in repos or not branch:
+            raise CouncilError(f"--branch: '{part}' must be <repo>=<branch> with a repo of this task ({', '.join(repos)}).")
+        out[repo] = branch
+    return out
+
+
 def normalize_author(author: str) -> str:
     return "agy" if author in ("antigravity", "agy") else author
 
@@ -274,8 +293,9 @@ def cmd_init(a) -> None:
     if not t.exists:
         t.meta = {"taskId": task_id, "title": title, "mode": a.mode, "lane": lane, "repos": repos,
                   "baseBranch": a.base, "createdAt": hq.now(), "branches": {}, "gates": {}, "templates": {}}
-        if a.branch:
-            t.meta["branches"] = {r: a.branch for r in repos}
+        t.meta["branches"] = parse_branches(a.branch, repos)
+        if lane == "S" and len(repos) > 1:
+            print("WARNING: lane S is for one repo; a multi-repo change should be lane M or higher.")
     subst = {"{{TASK_ID}}": task_id, "{{TITLE}}": title, "{{MODE}}": a.mode, "{{LANE}}": lane,
              "{{REPOS}}": ", ".join(repos), "{{DATE}}": hq.now(), "{{BASE}}": a.base,
              "{{BRANCH}}": a.branch or "<RELEASE_BRANCH>",
@@ -369,7 +389,8 @@ def cmd_debate(a) -> None:
     if lane["research"] and t.is_template("01-research.md"):
         raise CouncilError("01-research.md is empty. Run `council research` (or fill it) first.")
 
-    docs = {"MULTI-REPO RESEARCH (01-research.md)": hq.read(t.path("01-research.md"))}
+    docs = {} if t.is_template("01-research.md") else \
+        {"MULTI-REPO RESEARCH (01-research.md)": hq.read(t.path("01-research.md"))}
     outputs: dict[str, str] = {}
     who: dict[str, str] = {}
     notes: list[str] = []
@@ -427,10 +448,50 @@ def cmd_debate(a) -> None:
 
 # --------------------------------------------------------------------------- review & findings
 
-def review_prompt(t: hq.Task, author: str, reviewer: str, patches: dict[str, tuple[Path, str]]) -> str:
+def latest_impl_log(text: str) -> str:
+    """04-impl-log.md without older verification runs (only the newest table is evidence)."""
+    marker = "\n### Verification run "
+    if text.count(marker) <= 1:
+        return text
+    head, *runs = text.split(marker)
+    return head + marker + runs[-1] + f"\n\n({len(runs) - 1} older verification run(s) omitted)"
+
+
+def previous_findings(t: hq.Task) -> str:
+    rows = [f"- {f.get('id')} [{f.get('severity')}/{f.get('status')}] {f.get('repo', '')}/{f.get('file', '')}:"
+            f"{f.get('line', '')} {f.get('title', '')}{' | note: ' + f['note'] if f.get('note') else ''}"
+            for f in t.findings()]
+    return "\n".join(rows)
+
+
+def run_detector(t: hq.Task, repo: str, rp: Path, out_dir: Path) -> str:
+    """Run the repo's own review detector (config: review_detector), read-only, once per round."""
+    cmd = hq.load_config()["repos"].get(repo, {}).get("review_detector")
+    if not cmd or DRY_RUN:
+        return ""
+    argv = expand(cmd.replace("{base}", hq.resolve_base(rp, t.base) or t.base))
+    script = next((a for a in argv if a.endswith((".mjs", ".js", ".py"))), None)
+    if script and not (rp / script).exists():
+        return ""
+    rc, out = run_check(argv, rp, 180)
+    hq.write(out_dir / f"{repo}-detector.txt", f"$ {' '.join(argv)}\nexit={rc}\n\n{out}")
+    return out.strip()[:12000] if rc == 0 else ""
+
+
+def review_prompt(t: hq.Task, author: str, reviewer: str, patches: dict[str, tuple[Path, str]],
+                  detectors: dict[str, str] | None = None) -> str:
     parts = [role("critic-codex.md"),
+             section("TASK BRIEF: acceptance criteria and non-goals (00-brief.md)", hq.read(t.path("00-brief.md"))),
              section("APPROVED PLAN (03-plan.md)", hq.read(t.path("03-plan.md"))),
-             section("IMPLEMENTATION & VERIFY LOG (04-impl-log.md)", hq.read(t.path("04-impl-log.md")))]
+             section("IMPLEMENTATION LOG + LATEST VERIFY (04-impl-log.md)", latest_impl_log(hq.read(t.path("04-impl-log.md"))))]
+    prev = previous_findings(t)
+    if prev:
+        parts.append(section("FINDINGS FROM EARLIER ROUNDS (check each fix; do not re-report a finding that is "
+                             "false_positive/wontfix unless the code around it changed; re-report a 'fixed' one only "
+                             "if it is NOT really fixed)", prev))
+    for repo, out in (detectors or {}).items():
+        if out:
+            parts.append(section(f"{repo}: REPO REVIEW DETECTOR OUTPUT (criteria and files that apply; read them)", out))
     diff_lines = []
     for repo, (patch, stat) in patches.items():
         diff_lines.append(f"### {repo}\nFull patch file (read ALL of it): {patch}\n```\n{stat}\n```")
@@ -461,8 +522,19 @@ def valid_review(data: dict | None) -> bool:
         and isinstance(data.get("findings", []), list)
 
 
-def merge_findings(existing: list[dict], new: list[dict], round_no: int) -> list[dict]:
-    """Add this round's findings, merging duplicates reported by several reviewers."""
+def same_finding(g: dict, f: dict) -> bool:
+    same_place = g.get("repo") == f.get("repo") and g.get("file") == f.get("file") and \
+        abs(int(g.get("line") or 0) - int(f.get("line") or 0)) <= 3
+    return same_place and difflib.SequenceMatcher(None, str(g.get("title", "")).lower(),
+                                                  str(f.get("title", "")).lower()).ratio() > 0.55
+
+
+def merge_findings(existing: list[dict], new: list[dict], round_no: int,
+                   code: dict[str, str] | None = None) -> list[dict]:
+    """Add this round's findings, merging duplicates: within the round (several reviewers) and across rounds
+    (a finding already triaged false_positive/wontfix is not re-opened; a 'fixed' one that is reported again
+    is re-opened: the fix did not work). Each finding remembers the code fingerprint it was found on."""
+    existing = list(existing)
     this_round: list[dict] = []
     for f in new:
         sev = str(f.get("severity", "INFO")).upper()
@@ -471,23 +543,23 @@ def merge_findings(existing: list[dict], new: list[dict], round_no: int) -> list
             f["line"] = int(f.get("line") or 0)
         except (TypeError, ValueError):
             f["line"] = 0
-        dup = None
-        for g in this_round:
-            same_place = g.get("repo") == f.get("repo") and g.get("file") == f.get("file") and \
-                abs(g["line"] - f["line"]) <= 3
-            similar = difflib.SequenceMatcher(None, str(g.get("title", "")).lower(),
-                                              str(f.get("title", "")).lower()).ratio() > 0.55
-            if same_place and similar:
-                dup = g
-                break
+        old = next((g for g in existing if same_finding(g, f)), None)
+        if old is not None:
+            old["reporters"] = sorted(set(old.get("reporters", [])) | set(f["reporters"]))
+            if old.get("status") == "fixed":
+                old.update({"status": "open", "round": round_no, "code": (code or {}).get(str(f.get("repo")), ""),
+                            "note": (old.get("note", "") + f" | re-reported in round {round_no}: fix not effective").strip(" |")})
+            continue
+        dup = next((g for g in this_round if same_finding(g, f)), None)
         if dup:
             dup["reporters"] = sorted(set(dup["reporters"] + f["reporters"]))
             if SEVERITIES.index(f["severity"]) < SEVERITIES.index(dup["severity"]):
                 dup["severity"] = f["severity"]
             continue
-        f.update({"id": f"R{round_no}-{len(this_round) + 1}", "round": round_no, "status": "open", "note": ""})
+        f.update({"id": f"R{round_no}-{len(this_round) + 1}", "round": round_no, "status": "open", "note": "",
+                  "code": (code or {}).get(str(f.get("repo")), "")})
         this_round.append(f)
-    return list(existing) + this_round
+    return existing + this_round
 
 
 def cmd_review(a) -> None:
@@ -517,9 +589,10 @@ def cmd_review(a) -> None:
     override = [r.strip() for r in a.reviewers.split(",") if r.strip()] if a.reviewers else None
     if override and (author in override or any(models.cli_of(r) == models.cli_of(author) for r in override)):
         raise CouncilError("The author cannot review their own code.")
+    detectors = {repo: run_detector(t, repo, task_checkout(t, repo), rdir) for repo in patches}
     print(f"Round {round_no}: author={author}, {lane['reviewers']} independent reviewer(s), in parallel")
     results, errors, notes = models.run_reviewers(author, lane["reviewers"], override,
-                                                  lambda r: review_prompt(t, author, r, patches), t,
+                                                  lambda r: review_prompt(t, author, r, patches, detectors), t,
                                                   f"review-r{round_no}", timeout())
     reviewers = sorted(results) + sorted(e for e in errors if e not in results)
     if not results:
@@ -542,7 +615,7 @@ def cmd_review(a) -> None:
                 new.append(f)
     for r in errors:
         verdicts[r] = "FAILED"
-    merged = merge_findings(store_findings, new, round_no)
+    merged = merge_findings(store_findings, new, round_no, fingerprints)
     hq.write(t.path("findings.json"), json.dumps({"findings": merged}, indent=2, ensure_ascii=False) + "\n")
 
     t.meta["review"] = {"round": round_no, "at": hq.now(), "author": author, "reviewers": reviewers,
@@ -594,6 +667,8 @@ def cmd_triage(a) -> None:
     hit = [f for f in findings if f.get("id") == a.id]
     if not hit:
         raise CouncilError(f"Finding {a.id} not found.")
+    if hit[0].get("severity") == "CRITICAL" and a.status in ("false_positive", "wontfix") and not (a.note or "").strip():
+        raise CouncilError(f"{a.id} is CRITICAL: marking it {a.status} needs --note \"<why, with evidence>\".")
     hit[0]["status"], hit[0]["note"] = a.status, a.note or hit[0].get("note", "")
     hq.write(t.path("findings.json"), json.dumps({"findings": findings}, indent=2, ensure_ascii=False) + "\n")
     t.log("triage", id=a.id, status=a.status)
@@ -622,13 +697,75 @@ ERROR_LINE = re.compile(
     r"(?:\(\d+,\d+\)|:\d+:\d+)\s*[:-]\s*error\b", re.M)
 
 
-def judge(rc: int, output: str, repo: Path, changed: set[str], baseline: bool) -> tuple[str, str]:
-    """(status, note). With baseline=True a failing whole-repo check passes as PRE-EXISTING when every
-    reported error is in a file this change did not touch (e.g. 41 old TS errors on develop)."""
+ERROR_SIG = re.compile(ERROR_LINE.pattern + r"\s*(?P<msg>[^\n]*)", re.M)
+
+
+def error_signatures(output: str, root: Path) -> set[str]:
+    """`file|code: message` for every compiler error, without line numbers (they shift when code moves)."""
+    rootp = root.resolve().as_posix().rstrip("/")
+    sigs = set()
+    for m in ERROR_SIG.finditer(output):
+        f = m.group("file").replace("\\", "/")
+        f = f[len(rootp) + 1:] if f.startswith(rootp + "/") else f
+        msg = re.sub(r"\s*\[[^\]]*\]\s*$", "", m.group("msg")).strip()  # dotnet appends " [project.csproj]"
+        sigs.add(f"{f}|{msg}")
+    return sigs
+
+
+def baseline_errors(repo_name: str, rp: Path, mb: str, cid: str, argv: list[str], timeout_s: int) -> set[str] | None:
+    """Errors the same check reports on the fork point itself (a clean export of `mb`, the repo's node_modules
+    linked in). Cached per (repo, fork point, check). None if the baseline cannot be computed."""
+    d = hq.tasks_root() / "_state" / "baselines"
+    key = f"{repo_name}-{mb[:12]}-{re.sub(r'[^A-Za-z0-9._-]', '_', cid)}"
+    cache = d / f"{key}.json"
+    if cache.exists():
+        try:
+            return set(json.loads(hq.read(cache))["errors"])
+        except (ValueError, KeyError):
+            pass
+    src = d / f"src-{key}"
+    shutil.rmtree(src, ignore_errors=True)
+    src.mkdir(parents=True)
+    try:
+        proc = subprocess.Popen(["git", "-C", str(rp), "archive", "--format=tar", mb], stdout=subprocess.PIPE)
+        with tarfile.open(fileobj=proc.stdout, mode="r|") as tf:
+            tf.extractall(src, **({"filter": "data"} if hasattr(tarfile, "data_filter") else {}))
+        if proc.wait(timeout=600) != 0:
+            return None
+        if (rp / "node_modules").is_dir():
+            os.symlink(rp / "node_modules", src / "node_modules", target_is_directory=True)
+        rc, out = run_check(argv, src, timeout_s)
+        errs = error_signatures(out, src) if rc else set()
+        if rc and not errs:
+            return None  # the base does not even run this check in a parseable way
+        hq.write(cache, json.dumps({"repo": repo_name, "merge_base": mb, "check": cid, "exit": rc,
+                                    "errors": sorted(errs)}, indent=1) + "\n")
+        return errs
+    except (OSError, subprocess.SubprocessError, tarfile.TarError):
+        return None
+    finally:
+        shutil.rmtree(src, ignore_errors=True)
+
+
+def judge(rc: int, output: str, repo: Path, changed: set[str], baseline: bool,
+          base_errors: set[str] | None = None) -> tuple[str, str]:
+    """(status, note). A failing whole-repo check with baseline=True passes as PRE-EXISTING only when every
+    error already exists on the fork point (base_errors). Any new error FAILS, also one in a caller file this
+    change did not touch. Without base_errors (baseline not computable) it falls back to "no error in a changed
+    file", which is weaker and says so."""
     if rc == 0:
         return "PASS", ""
     if not baseline:
         return "FAIL", ""
+    if base_errors is not None:
+        cur = error_signatures(output, repo)
+        if not cur:
+            return "FAIL", "could not parse errors"
+        new = sorted(cur - base_errors)
+        if new:
+            files = sorted({n.split("|", 1)[0] for n in new})
+            return "FAIL", f"{len(new)} new error(s) vs the fork point, in: {', '.join(files[:5])}"
+        return "PRE-EXISTING", f"{len(cur)} error(s), all already on the fork point"
     files = {m.group("file").replace("\\", "/") for m in ERROR_LINE.finditer(output)}
     if not files:
         return "FAIL", "could not parse errors"
@@ -639,7 +776,8 @@ def judge(rc: int, output: str, repo: Path, changed: set[str], baseline: bool) -
     mine = sorted({f for f in norm for c in changed if f == c or f.endswith("/" + c)})
     if mine:
         return "FAIL", f"errors in changed files: {', '.join(mine[:5])}"
-    return "PRE-EXISTING", f"{len(norm)} file(s) with old errors, none in this change"
+    return "PRE-EXISTING", (f"{len(norm)} file(s) with errors, none in a changed file (WEAK: baseline on the fork "
+                            "point unavailable, a broken caller would not be noticed)")
 
 
 def expand(cmd: str, files: list[str] | None = None) -> list[str]:
@@ -724,7 +862,21 @@ def cmd_verify(a) -> int:
             print(f"[{repo_name}] no changes vs {base}: nothing to verify.")
             continue
         changed = set(snap.files)
-        for cid, argv, baseline in plan_checks_ex(repo_name, rp, snap.files, a.full, a.slow):
+        if t and t.meta.get("lane") == "S":
+            pats = hq.autonomy(cfg)["risk"]["paths"]
+            risky = [f for f in snap.files if any(re.search(x, f) for x in pats)]
+            if risky:
+                print(f"WARNING: lane S task touches sensitive paths ({', '.join(risky[:4])}). Consider "
+                      f"`council update --task-id {t.id} --lane M` (more review).")
+        planned = plan_checks_ex(repo_name, rp, snap.files, a.full, a.slow)
+        rcfg = cfg["repos"][repo_name]
+        if any(c.get("dotnet_tests") for c in rcfg.get("checks", [])) and not a.full and \
+                any(f.endswith(".cs") for f in snap.files) and \
+                not any(cid in {c["id"] for c in rcfg["checks"] if c.get("dotnet_tests")} for cid, _, _ in planned):
+            print(f"WARNING: [{repo_name}] no xUnit project covers the changed .cs files: 0 tests ran for them.")
+            results.append({"repo": repo_name, "check": "unit-tests", "cmd": "-", "exit": 0, "status": "NO-TESTS",
+                            "note": "no test project covers the changed files", "sec": 0, "log": "-"})
+        for cid, argv, baseline in planned:
             shown = " ".join(shlex.quote(x) for x in argv)
             print(f"[{repo_name}] {cid}: {shown[:140]}{'...' if len(shown) > 140 else ''}", flush=True)
             started = time.time()
@@ -732,7 +884,11 @@ def cmd_verify(a) -> int:
             dur = int(time.time() - started)
             log = logdir / f"{repo_name}-{cid.replace('#', '_')}.log"
             hq.write(log, f"$ {shown}\n\n{out}\n\nexit={rc}\n")
-            status, note = judge(rc, out, rp, changed, baseline)
+            base_errs = None
+            if baseline and rc != 0 and not DRY_RUN and snap.mb:
+                print("    errors found: computing the same check on the fork point (cached afterwards)...", flush=True)
+                base_errs = baseline_errors(repo_name, rp, snap.mb, cid, argv, a.timeout)
+            status, note = judge(rc, out, rp, changed, baseline, base_errs)
             results.append({"repo": repo_name, "check": cid, "cmd": shown, "exit": rc, "status": status,
                             "note": note, "sec": dur, "log": str(log)})
             print(f"    -> {status} exit {rc} ({dur}s){' - ' + note if note else ''}"
@@ -746,6 +902,8 @@ def cmd_verify(a) -> int:
             print(f"[{repo_name}] Browser QA still required: {browser}")
 
     ok = all(r["status"] != "FAIL" for r in results)
+    if any(r["status"] == "NO-TESTS" for r in results):
+        print("NOTE: some changed code has no automated tests (see NO-TESTS rows); add a test or show manual evidence.")
     pre = sum(r["status"] == "PRE-EXISTING" for r in results)
     print(f"\nVERIFY {'PASSED' if ok else 'FAILED'}{' (DRY RUN: not evidence)' if DRY_RUN else ''}: "
           f"{sum(r['status'] == 'PASS' for r in results)}/{len(results)} green"
@@ -868,6 +1026,16 @@ def release_problems(t: hq.Task, current: dict[str, str]) -> list[str]:
     crit = t.open_criticals()
     if crit:
         problems.append(f"{len(crit)} open CRITICAL finding(s): {', '.join(str(f.get('id')) for f in crit)}")
+    # A CRITICAL marked fixed must really have been fixed: the code must differ from where it was found.
+    for f in t.findings():
+        if f.get("severity") == "CRITICAL" and f.get("status") == "fixed" and f.get("code") and \
+                f.get("code") == current.get(str(f.get("repo"))):
+            problems.append(f"{f.get('id')} is marked fixed but {f.get('repo')} has not changed since it was reported")
+    if rv:
+        silent = [r for r, v in rv.get("verdicts", {}).items() if v == "CHANGES_REQUESTED"
+                  and not any(r in f.get("reporters", []) and f.get("round") == rv.get("round") for f in t.findings())]
+        if silent:
+            problems.append(f"reviewer(s) {', '.join(silent)} asked for changes without a finding: read 05-review.md")
     return problems
 
 
@@ -958,6 +1126,10 @@ def next_step(t: hq.Task) -> tuple[str, str]:
     crit = t.open_criticals()
     if crit:
         return "5-fix", f"Fix CRITICAL {', '.join(str(f.get('id')) for f in crit)}, triage them, verify, review again."
+    unfixed = [str(f.get("id")) for f in t.findings() if f.get("severity") == "CRITICAL" and f.get("status") == "fixed"
+               and f.get("code") and f.get("code") == current.get(str(f.get("repo")))]
+    if unfixed:
+        return "5-fix", f"{', '.join(unfixed)} marked fixed but the code is unchanged: fix, verify, review again."
     rel = t.gate_state("release")
     if rel != "APPROVED":
         why = " (something changed after approval)" if rel == "STALE" else ""
@@ -1062,6 +1234,51 @@ def cmd_close(a) -> None:
     print(f"{t.id} closed.")
 
 
+def cmd_update(a) -> None:
+    """Change a running task without editing meta.json by hand."""
+    t = need_task(a.task_id)
+    cfg = hq.load_config()
+    changes = []
+    if a.add_repo:
+        for r in [x.strip() for x in a.add_repo.split(",") if x.strip()]:
+            if r not in cfg["repos"]:
+                raise CouncilError(f"Unknown repo {r} (config/repos.json).")
+            if r not in t.meta["repos"]:
+                t.meta["repos"].append(r)
+                changes.append(f"+repo {r}")
+        if changes and t.meta.get("gates"):
+            t.meta["gates"] = {}
+            changes.append("gates revoked (the approved plan did not cover the new repo)")
+    if a.branch:
+        t.meta.setdefault("branches", {}).update(parse_branches(a.branch, t.repos))
+        changes.append(f"branches {t.meta['branches']}")
+    if a.lane and a.lane != t.meta.get("lane"):
+        changes.append(f"lane {t.meta.get('lane')} -> {a.lane}")
+        t.meta["lane"] = a.lane
+    if a.base:
+        t.meta["baseBranch"] = a.base
+        changes.append(f"base {a.base}")
+    if not changes:
+        raise CouncilError("Nothing to change: give --add-repo, --branch, --lane or --base.")
+    t.log("update", changes=changes)
+    t.save()
+    print(f"{t.id}: " + "; ".join(changes))
+    print(f"Next: {next_step(hq.Task(t.id))[1]}")
+
+
+def cmd_risk(a) -> int:
+    """Would shipping this branch need the user? Same rule the guard uses for deploys (agy/Codex use this)."""
+    rp = Path(a.path).resolve() if a.path else hq.repo_path(a.repo)
+    name = hq.canonical_repo_name(rp) or a.repo
+    reasons = hq.change_risk(rp, a.rev, a.base, name)
+    if reasons:
+        print(f"ASK THE USER before deploying {a.rev} of {name}:\n  - " + "\n  - ".join(reasons))
+        return 3
+    print(f"ROUTINE: {a.rev} of {name} is small and mostly additive; deploy to "
+          f"{', '.join(hq.autonomy()['auto_deploy_envs'])} without asking (report it afterwards).")
+    return 0
+
+
 def cmd_worktree(a) -> None:
     import sync_skills  # local module
     branch = a.branch or f"feat/{a.task_id}"
@@ -1089,6 +1306,12 @@ def cmd_worktree(a) -> None:
             print(p.stdout.strip() or f"Created {wt}")
         if sync_skills.sync_checkout(repo_name, wt, quiet=False):
             print(f"WARNING: skill sync for {wt} reported problems (see above).")
+        t = hq.Task(a.task_id)
+        if t.exists and not t.corrupt and repo_name in t.repos:
+            t.meta.setdefault("branches", {})[repo_name] = branch
+            t.log("worktree", repo=repo_name, branch=branch)
+            t.save()
+            print(f"Task {t.id}: {repo_name} now works on {branch} in {wt}")
 
 
 # =========================================================================== CLI
@@ -1113,8 +1336,24 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--lane", "-l", choices=list(LANES), help="S|M|L|H (default: H for hotfix, else M)")
     p.add_argument("--repos", "-r", default="hr-leave-module")
     p.add_argument("--base", "-b", default="develop")
-    p.add_argument("--branch", help="release branch name (same in every repo)")
+    p.add_argument("--branch", help="release branch: one name for every repo, or repo=branch,repo2=branch2")
     p.set_defaults(fn=cmd_init)
+
+    p = sub.add_parser("update", help="change a task: --add-repo, --branch, --lane, --base")
+    task_arg(p)
+    p.add_argument("--add-repo")
+    p.add_argument("--branch", help="one name for every repo, or repo=branch,repo2=branch2")
+    p.add_argument("--lane", choices=list(LANES))
+    p.add_argument("--base")
+    p.set_defaults(fn=cmd_update)
+
+    p = sub.add_parser("risk", help="would deploying this branch need the user? (exit 3 = ask, 0 = routine)")
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("--repo", "-r")
+    g.add_argument("--path", help="a checkout path (e.g. a worktree)")
+    p.add_argument("--rev", default="HEAD")
+    p.add_argument("--base", "-b", default="develop")
+    p.set_defaults(fn=cmd_risk)
 
     p = sub.add_parser("confirm-brief", help="HUMAN: confirm an AI-drafted 00-brief.md")
     task_arg(p)

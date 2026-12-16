@@ -37,7 +37,7 @@ SHARED_SKILLS_DIR = HQ_ROOT / "shared-skills"
 OVERLAYS_DIR = HQ_ROOT / "repo-overlays"
 
 # Files that must never be read by a model or copied into a review patch.
-SECRET_GLOBS = [".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*", "id_ed25519*", "*.keystore"]
+SECRET_GLOBS = [".env", ".env.*", "*.env", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*", "id_ed25519*", "*.keystore"]
 SECRET_ALLOW = {".env.example", ".env.sample", ".env.template"}
 EMPTY_FINGERPRINT = "empty"
 
@@ -203,6 +203,10 @@ class Snapshot:
         self.rev = rev
         self.tree = git_strict(repo, "rev-parse", f"{rev}^{{tree}}").strip() if rev else snapshot_tree(repo)
         self.mb = merge_base(repo, base, rev or "HEAD")
+        if self.mb is None and git(repo, "rev-parse", "--verify", "--quiet", "HEAD"):
+            # Never fall back to HEAD silently: that would hide every commit already made on the branch.
+            raise GitError(f"{repo}: cannot find where {rev or 'HEAD'} forked from '{base}' (no origin/{base}, {base}, "
+                           "main or master in common history). Fetch the base branch or pass the right --base.")
         self.base_label = f"merge-base({resolve_base(repo, base)})={self.mb[:10]}" if self.mb else "no base found"
         self.changes = _raw_changes(repo, self.mb or "HEAD", self.tree)
 
@@ -246,6 +250,83 @@ def changed_files(repo: Path, base: str) -> list[str]:
 def code_fingerprint(repo: Path, base: str, rev: str | None = None) -> str:
     """Fingerprint of the working copy (rev=None) or of a commit (what a push would actually send)."""
     return Snapshot(repo, base, rev).fingerprint
+
+
+# --------------------------------------------------------------------------- change risk (autonomy policy)
+
+DEFAULT_AUTONOMY = {
+    "auto_commit": True,         # commit on a feature/release branch without asking
+    "auto_push": True,           # push a feature/release branch without asking
+    "auto_pr_create": True,      # open a PR (merging one always asks)
+    "auto_deploy_envs": ["dev", "mia", "map-stag"],  # deployment/<env> merges+pushes that are routine
+    "risk": {
+        "paths": [
+            r"(^|/)[Mm]igrations?/", r"\.migration\.ts$", r"\.entity\.ts$", r"(^|/)(schema|seeds?)/",
+            r"(?i)(^|/)(iam|auth|authentication|authorization|permissions?|rbac)(/|\.)",
+            r"(?i)payroll|statutory|payslip|cpf|epf|socso",
+            r"(^|/)(package\.json|yarn\.lock|package-lock\.json|pnpm-lock\.yaml)$", r"\.csproj$",
+            r"(^|/)Directory\.(Packages|Build)\.props$", r"(^|/)\.github/", r"(^|/)Dockerfile", r"docker-compose",
+            r"(^|/)appsettings[^/]*\.json$", r"(^|/)build-utils/",
+        ],
+        "max_removed_lines": 40,  # lines deleted or rewritten in code that already existed (tests/docs excluded)
+        "max_files": 40,
+    },
+}
+NOT_LOGIC = re.compile(r"(\.(spec|test)\.[cm]?[jt]sx?$|(^|/)(__tests__|tests?|e2e)/|\.Tests/|\.md$|(^|/)docs/|"
+                       r"(^|/)specs/|(^|/)assets/translations/)", re.I)
+
+
+def autonomy(cfg: dict | None = None) -> dict:
+    """The autonomy policy (config/repos.json "autonomy", defaults above)."""
+    cfg = cfg if cfg is not None else load_config()
+    pol = {**DEFAULT_AUTONOMY, **{k: v for k, v in cfg.get("autonomy", {}).items() if not k.startswith("$")}}
+    pol["risk"] = {**DEFAULT_AUTONOMY["risk"], **pol.get("risk", {})}
+    return pol
+
+
+def change_risk(repo: Path, rev: str, base: str, repo_name: str | None = None) -> list[str]:
+    """Why shipping `rev` (its changes since it forked from `base`) should be confirmed by a human.
+
+    [] means routine: small and mostly additive. Reasons: sensitive paths (migrations, entities, auth, payroll,
+    dependencies, CI/deploy config), deleted files, many existing lines rewritten (= changes old flow/logic),
+    or a very large change. Raises GitError when git cannot answer (the caller then asks).
+    """
+    cfg = load_config()
+    pol = autonomy(cfg)["risk"]
+    mb = merge_base(repo, base, rev)
+    if not mb:
+        raise GitError(f"cannot find where {rev} forked from {base}")
+    patterns = list(pol["paths"]) + list(cfg.get("repos", {}).get(repo_name or "", {}).get("risk_paths", []))
+    risky, deleted, files, removed = [], [], 0, 0
+    raw = git_strict(repo, "diff", "--numstat", "-z", "-M", "--no-color", mb, rev).split("\0")
+    i = 0
+    while i < len(raw) - 1:
+        added, gone, path = raw[i].split("\t", 2)
+        if path == "":  # rename: "a\tb\t\0old\0new\0"
+            path = raw[i + 2]
+            i += 3
+        else:
+            i += 1
+        files += 1
+        if any(re.search(p, path) for p in patterns):
+            risky.append(path)
+        if gone != "-" and not NOT_LOGIC.search(path):
+            removed += int(gone)
+    for line in git_strict(repo, "diff", "--name-status", "--no-renames", mb, rev).splitlines():
+        st, _, path = line.partition("\t")
+        if st.startswith("D") and not NOT_LOGIC.search(path):
+            deleted.append(path)
+    reasons = []
+    if risky:
+        reasons.append(f"touches sensitive areas: {', '.join(risky[:6])}{' ...' if len(risky) > 6 else ''}")
+    if deleted:
+        reasons.append(f"deletes {len(deleted)} existing file(s): {', '.join(deleted[:4])}")
+    if removed > pol["max_removed_lines"]:
+        reasons.append(f"rewrites/removes {removed} lines of existing code (routine limit {pol['max_removed_lines']}): "
+                       "may change existing behaviour")
+    if files > pol["max_files"]:
+        reasons.append(f"{files} files changed (routine limit {pol['max_files']})")
+    return reasons
 
 
 def tracked(repo: Path, rel: str) -> bool:

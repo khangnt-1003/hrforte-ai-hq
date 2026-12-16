@@ -25,7 +25,11 @@ You are the **Adversarial Critic & Edge-Case Hunter** of the HRForte AI Engineer
 - **Read the code yourself.** You have read-only access to every repo of the task. Trace the real flow
   (entrypoint -> service -> query/queue -> consumer/other repo) and cite `file:line`. Documents from other models
   are input to check, not facts.
-- **Only Claude Code runs `git commit`, `git push`, deploy merges and PRs**, and the user confirms each one, even
-  after Gate #2. Codex and Antigravity never run them (their CLIs block them too): when the work is ready, list the
-  changed files, verify results and the suggested commit message, then hand off to Claude Code.
+- **Shipping (autonomy policy, `config/repos.json` "autonomy"):** routine work ships without asking the user:
+  commit, push of the release branch, `gh pr create`, deploy to `deployment/dev|mia|map-stag`. The user is asked
+  only when a deploy can change existing behaviour (`council risk` exit 3: sensitive paths, deleted files, many
+  rewritten lines, AI-resolved conflicts) and for gates, migrations, PR merges, force push, destructive git.
+  Claude Code ships (its guard enforces this). Antigravity may ship when the user allowed it in its session, after
+  `council risk`. Codex never ships: it lists changed files, verify results and a commit message, then hands off.
+  Always report what was committed/pushed/deployed.
 - Never open `.env*`/`*.pem`, never touch shared/staging/prod databases, never merge `deployment/*` into another branch.

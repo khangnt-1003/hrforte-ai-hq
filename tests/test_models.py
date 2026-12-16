@@ -87,6 +87,20 @@ class QuotaFallback(FakeWorld):
         argv, _, _ = models.model_cmd("codex", pf, t.path("raw/x.md"), t.dir, [self.repo])
         self.assertEqual(argv[argv.index("-s") + 1], "read-only")
 
+    def test_rate_limit_cools_down_briefly_and_answers_about_quota_are_not_errors(self):
+        self.assertEqual(models.quota_kind("Error: 529 overloaded_error"), "transient")
+        self.assertEqual(models.quota_kind("You've hit your usage limit"), "quota")
+        self.assertIsNone(models.quota_kind("exit 1: segmentation fault"))
+        self.start(lane="S")
+        saved = models.call_model
+        models.call_model = lambda *a, **k: (1, "", "HTTP 429 Too Many Requests")
+        try:
+            with self.assertRaises(models.QuotaError) as cm:
+                models.invoke("codex", "hi", hq.Task("CU-1"), "x", 10)
+        finally:
+            models.call_model = saved
+        self.assertEqual(cm.exception.minutes, 5)
+
     def test_legacy_flat_model_config(self):
         cfg = hq.load_config()
         cfg["models"] = {"architect": "codex", "critic": "claude", "lead": "agy"}
@@ -217,7 +231,8 @@ class InstallGuards(unittest.TestCase):
             (home / ".codex").mkdir()
             agy = home / ".gemini" / "antigravity-cli"
             agy.mkdir(parents=True)
-            (agy / "settings.json").write_text(json.dumps({"permissions": {"allow": ["command(git status)"]}}))
+            (agy / "settings.json").write_text(json.dumps({"permissions": {
+                "allow": ["command(git status)"], "deny": ["command(git commit)", "command(rm -rf)"]}}))
             cfg = home / ".gemini" / "config"
             cfg.mkdir()
             (cfg / "config.json").write_text(json.dumps({"userSettings": {"globalPermissionGrants": {
@@ -228,9 +243,16 @@ class InstallGuards(unittest.TestCase):
                 self.assertEqual(install_guards.main([]), 0)
             rules = (home / ".codex" / "rules" / "ai-hq.rules").read_text()
             self.assertIn('pattern=["git", "push"], decision="forbidden"', rules)
+            self.assertIn("deploy.sh", rules)
             st = json.loads((agy / "settings.json").read_text())
-            self.assertIn("command(git commit)", st["permissions"]["deny"])
+            deny = st["permissions"]["deny"]
+            self.assertNotIn("command(git commit)", deny)  # agy may commit when the user allows it
+            self.assertIn("command(git push origin develop)", deny)
+            self.assertIn("command(git push --force)", deny)
+            self.assertIn("command(rm -rf)", deny)  # the user's own entries stay
             self.assertEqual(st["permissions"]["allow"], ["command(git status)"])
+            self.assertIn("council.sh risk", (home / ".gemini" / "GEMINI.md").read_text())
+            self.assertIn("Ready for Claude Code", (home / ".codex" / "AGENTS.md").read_text())
             grants = json.loads((cfg / "config.json").read_text())["userSettings"]["globalPermissionGrants"]
             self.assertEqual(grants["allow"], ["command(git show)"])
             settings = json.loads((home / ".claude" / "settings.json").read_text())
@@ -241,7 +263,7 @@ class InstallGuards(unittest.TestCase):
                 self.assertEqual(install_guards.main(["--uninstall"]), 0)
             self.assertFalse((home / ".codex" / "rules" / "ai-hq.rules").exists())
             st = json.loads((agy / "settings.json").read_text())
-            self.assertNotIn("deny", st.get("permissions", {}))
+            self.assertEqual(st["permissions"]["deny"], ["command(rm -rf)"])
             self.assertNotIn("ai-hq:begin", (home / ".codex" / "AGENTS.md").read_text())
 
 

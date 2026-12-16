@@ -26,7 +26,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import hqlib as hq  # noqa: E402
 
 SKILL_PATH = re.compile(r"(?<![\w-])(?:[^\s\"']*/)?skills/([A-Za-z0-9._-]+)/SKILL\.md")
-AGY_READ = re.compile(r'read_file[^{]{0,8}\{"Path":"([^"]*?skills/([A-Za-z0-9._-]+)/SKILL\.md)')
+# A read_file call's JSON arguments, whatever the key order ({"Path":..} or {"StartLine":..,"Path":..}).
+AGY_READ = re.compile(r'read_file[^{]{0,8}\{[^{}]{0,300}?"(?:Path|AbsolutePath|path)":"([^"]*?skills/([A-Za-z0-9._-]+)/SKILL\.md)')
 MAINTENANCE = "/_ai-hq/"  # editing our own skills in _ai-hq is maintenance, not usage
 
 
@@ -159,8 +160,21 @@ def section_tasks(cutoff: str, lines: list[str], hints: list[str]) -> None:
     sources = Counter(next((h.get("source", "manual") for h in t.meta.get("history", []) if h.get("event") == "init"),
                            "manual").split(" ")[0] for t in tasks)
     lead_days, rounds, verify_runs, verify_fail = [], [], 0, 0
+    gate_wait: dict[str, list[float]] = defaultdict(list)
+    first_pass, reviewed = 0, 0
     for t in tasks:
         hist = t.meta.get("history", [])
+        # Time from "ready for the human" to the approval: how long gates wait for a person.
+        ready = {"plan": next((h["at"] for h in hist if h.get("event") == "debate"), None),
+                 "release": next((h["at"] for h in reversed(hist) if h.get("event") == "review"), None)}
+        for h in hist:
+            if h.get("event") == "approve" and ready.get(h.get("gate")):
+                a, b = (_dt.datetime.fromisoformat(parse_time(x)) for x in (ready[h["gate"]], h["at"]))
+                gate_wait[h["gate"]].append(max((b - a).total_seconds() / 3600, 0))
+        first_review = next((h for h in hist if h.get("event") == "review" and not h.get("simulated")), None)
+        if first_review:
+            reviewed += 1
+            first_pass += all(v == "APPROVED" for v in first_review.get("verdicts", {}).values())
         if t.meta.get("closed"):
             start = _dt.datetime.fromisoformat(parse_time(t.meta["createdAt"]))
             end = _dt.datetime.fromisoformat(parse_time(t.meta["closed"]))
@@ -181,7 +195,11 @@ def section_tasks(cutoff: str, lines: list[str], hints: list[str]) -> None:
               else "- Lead time: no closed task yet",
               f"- Review rounds per task: avg {statistics.mean(rounds):.1f}",
               f"- Verify runs: {verify_runs}, failed {verify_fail}"
-              + (f" ({verify_fail / verify_runs:.0%})" if verify_runs else ""), ""]
+              + (f" (rework rate {verify_fail / verify_runs:.0%})" if verify_runs else ""),
+              f"- First-pass review approval: {first_pass}/{reviewed}"
+              + (f" ({first_pass / reviewed:.0%})" if reviewed else ""),
+              "- Median wait at the human gates: " + (", ".join(
+                  f"{g} {statistics.median(v):.1f} h" for g, v in sorted(gate_wait.items())) or "no approval yet"), ""]
     findings = [f for t in tasks for f in t.findings() if f.get("id") != "findings.json"]
     sev = Counter(f.get("severity") for f in findings)
     status = Counter(f.get("status") for f in findings)
@@ -261,6 +279,11 @@ def section_guard(cutoff: str, lines: list[str], hints: list[str]) -> None:
     lines += ["| Decision | Category | Count |", "|---|---|---|"]
     lines += [f"| {dec} | {cat} | {n} |" for (dec, cat), n in sorted(c.items(), key=lambda x: -x[1])]
     lines.append("")
+    allowed = sum(n for (dec, _), n in c.items() if dec == "allow")
+    asked = sum(n for (dec, _), n in c.items() if dec == "ask")
+    if allowed or asked:
+        lines += [f"Autonomy: **{allowed}** routine action(s) ran without a prompt, **{asked}** needed the user "
+                  f"({asked / (allowed + asked):.0%} of protected operations).", ""]
     denies = sum(n for (dec, _), n in c.items() if dec == "deny")
     if denies:
         hints.append(f"The guard refused {denies} risky command(s): read them in the table above; if one category "

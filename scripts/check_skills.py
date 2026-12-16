@@ -8,7 +8,11 @@ For every SKILL.md / AGENTS.md / CLAUDE.md in shared-skills/ and repo-overlays/ 
 - no hard-coded machine paths (e:\\Zigvy, /Users/...)
 
 Overlay files are checked against their own repo; shared skills against all enabled repos.
-Exit 1 if there are errors (warnings alone exit 0). Usage: check_skills.py [--strict]
+Also checked: every `yarn <x>` / `npm run <x>` / `dotnet ... X.csproj` command and project in config/repos.json
+exists in that repo, and roles/ + templates/ have no machine paths.
+Exit 1 if there are errors (warnings alone exit 0). Without any repo in the workspace it exits 1 with
+--require-repos (use it in CI on a full checkout), else 0 with a loud warning.
+Usage: check_skills.py [--strict] [--require-repos]
 """
 from __future__ import annotations
 
@@ -130,16 +134,50 @@ def check_file(path: Path, repos: list[str], errors: list, warns: list) -> None:
             warns.append(f"{rel}: `{tok}` not found in {', '.join(repos)}")
 
 
+def check_config(enabled: list[str], errors: list) -> None:
+    """config/repos.json verify commands must name scripts/projects that really exist."""
+    cfg = hq.load_config()
+    for name in enabled:
+        rc = cfg["repos"][name]
+        cmds = [c.get(k, "") for c in rc.get("checks", []) for k in ("cmd", "full_cmd")] + [rc.get("review_detector", "")]
+        pkg = package_json(name)
+        for cmd in filter(None, cmds):
+            m = re.match(r"^(yarn|npm run)\s+([a-z][\w:.-]*)", cmd)
+            if m and pkg:
+                kind = "npm" if m.group(1) == "npm run" else "yarn"
+                if not node_has(name, kind, m.group(2)):
+                    errors.append(f"config/repos.json {name}: `{m.group(1)} {m.group(2)}` is not a script/bin of the repo")
+            for script in re.findall(r"\b((?:\.agents|scripts)/[\w./-]+\.(?:mjs|js|sh|py))\b", cmd):
+                if not path_exists(name, script) and not (hq.repo_path(name) / script).exists():
+                    errors.append(f"config/repos.json {name}: {script} does not exist")
+            for target in re.findall(r"dotnet \w+\s+([\w./-]+\.(?:sln|csproj))", cmd):
+                if not path_exists(name, target):
+                    errors.append(f"config/repos.json {name}: {target} does not exist")
+        sln = hq.read(hq.repo_path(name) / "HRF3.sln")
+        for proj in rc.get("dotnet_shared_projects", []) + rc.get("dotnet_shared_tests", []):
+            if sln and f'"{proj}"' not in sln and f'"{proj}\\' not in sln:  # project name or its folder
+                errors.append(f"config/repos.json {name}: project folder {proj} is not in HRF3.sln")
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--strict", action="store_true", help="treat warnings as errors")
+    ap.add_argument("--require-repos", action="store_true", help="fail when no company repo is in the workspace")
     a = ap.parse_args(argv)
     enabled = [r for r in hq.enabled_repos() if hq.is_git_repo(hq.repo_path(r))]
-    if not enabled:
-        print("No repos found in the workspace; nothing to check against.")
-        return 0
     errors: list[str] = []
     warns: list[str] = []
+    for f in sorted(list((hq.HQ_ROOT / "roles").glob("*.md")) + list(hq.TEMPLATES_DIR.glob("*.md"))):
+        hit = MACHINE_PATH.search(hq.read(f))
+        if hit:
+            errors.append(f"{f.relative_to(hq.HQ_ROOT)}: hard-coded machine path {hit.group(0)!r}")
+    if not enabled:
+        print(f"WARNING: no company repo found in {hq.workspace_root()}: skill facts were NOT checked "
+              "(only roles/templates). Run this on a machine with the repos checked out.")
+        for e in errors:
+            print(f"ERROR {e}")
+        return 1 if a.require_repos or errors else 0
+    check_config(enabled, errors)
     for f in sorted(hq.SHARED_SKILLS_DIR.glob("*/SKILL.md")):
         check_file(f, enabled, errors, warns)
     for repo_dir in sorted(p for p in hq.OVERLAYS_DIR.iterdir() if p.is_dir()):

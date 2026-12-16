@@ -22,5 +22,5 @@ write it to the repo's own plan/notes location the user names.
 Before saving, compare every claim with `git status` and `git diff --stat`. Never record planned edits as done.
 
 ## Moving to the other machine
-Commit and push the work branch only after the user confirms (house rule). `_ai-hq/tasks/` is git-ignored and does not
+Commit and push the work branch before handing off (routine under the autonomy policy; report it). `_ai-hq/tasks/` is git-ignored and does not
 travel: copy the handoff file yourself or paste its resume prompt.

@@ -4,20 +4,28 @@
   guard.py pretooluse    (PreToolUse, matcher "Bash")  -> allow / ask / deny a shell command
   guard.py sessionstart  (SessionStart)                -> warn about risky repo state at session start
 
+Autonomy policy (the user's decision, 2026-12-16): routine work runs without asking; the user is asked only when
+a change can alter existing behaviour or is hard to undo. Settings: config/repos.json "autonomy".
+
 Rules (most severe wins when a command line has several parts):
   DENY  merging/pulling/rebasing a deployment/* branch INTO another branch (one-way deploy)
-  DENY  pushing to develop/main/master/production directly
-  DENY  push, or start of a deploy, of a branch tracked by a council task whose release gate is not APPROVED for
-        the exact commit being pushed (its fingerprint must match the approved code)
-  DENY  printing .env / .env.* / *.pem / key files through the shell
-  ASK   git commit, git push, merges on a deployment branch (= deploy), gh pr create/merge,
-        council approve / confirm-brief, destructive git (reset --hard, clean -f, branch -D, push --delete),
+  DENY  pushing to develop/main/master/production directly (company repos; other repos: ask)
+  DENY  push, or deploy, of a branch tracked by a council task whose release gate is not APPROVED for the exact
+        commit (checked for the source branch, the destination branch and every branch merged into deployment/*)
+  DENY  reading .env / .env.* / *.env / *.pem / key files through the shell (readers, interpreters, copies, `<`)
+  ALLOW commit / push of a feature or release branch, `gh pr create`                         (routine)
+  ALLOW deploy merge + push to deployment/{dev,mia,map-stag} when the change is small and mostly additive
+        (hqlib.change_risk finds no reason), or when Council Gate #2 approved exactly that code
+  ASK   deploy whose change is risky: migrations/entities/auth/payroll/dependencies/CI paths, deleted files,
+        many existing lines rewritten, very large; merge conflicts resolved by the AI; direct commits on a
+        deployment branch; any other deployment env; force push; gh pr merge/close;
+        council approve / confirm-brief; destructive git (reset --hard, clean -f, branch -D, push --delete);
         DB migrations / seeds / HRForte.DbTool
   ASK   anything that mentions those operations but cannot be parsed with certainty
         (bash -c, eval, $(...), backticks, git aliases that run shell, broken quoting)
+  The same rules apply to the company deploy script (.agents/skills/deploy/deploy.sh commit|merge|push|resolve-done).
   (no output) anything else -> normal Claude Code permission flow
 
-The user asked: "commit, push and deploy must always be confirmed by me". ASK does exactly that.
 If the guard itself fails while judging a protected operation it ASKS; it never silently allows.
 """
 from __future__ import annotations
@@ -35,14 +43,21 @@ import hqlib as hq  # noqa: E402
 RANK = {"allow": 0, "ask": 1, "deny": 2}
 # Commands that would print a file's content into the model's context.
 READERS = {"cat", "less", "more", "head", "tail", "bat", "grep", "rg", "sed", "awk", "strings",
-           "xxd", "hexdump", "base64", "nl", "sort", "uniq", "diff", "jq", "yq", "type", "Get-Content", "od"}
+           "xxd", "hexdump", "base64", "nl", "sort", "uniq", "diff", "jq", "yq", "type", "Get-Content", "od",
+           # interpreters and tools that can print, send or copy a file
+           "python", "python3", "node", "ruby", "perl", "php", "deno", "bun", "source", ".", "openssl",
+           "curl", "wget", "nc", "tar", "zip", "gzip", "dd", "tee", "vi", "vim", "view", "nano", "code"}
+COPIERS = {"cp", "mv", "scp", "rsync", "install", "ln"}  # only their sources are checked (`cp .env.example .env` is fine)
+GIT_READERS = {"show", "diff", "blame", "cat-file", "grep", "log", "archive"}
+SECRET_MENTION = re.compile(r"[\w./~-]*(?:\.env(?:\.[\w-]+)?|\.(?:env|pem|key|p12|pfx|keystore))(?![\w-])")
 WRAPPERS = {"sudo", "time", "command", "exec", "nohup", "nice", "env", "xargs", "caffeinate", "timeout"}
 SHELLS = {"bash", "sh", "zsh", "dash", "ksh", "fish", "pwsh", "powershell", "cmd"}
 MIGRATION = re.compile(r"(migration:run|migration:revert|schema:sync|schema:drop|db:seed|seed:run|"
                        r"HRForte\.DbTool|dotnet\s+ef\s+database\s+update|typeorm\s+migration:run)")
 # Fail-safe: if a line mentions one of these and the parser reached no decision, ask.
 SENSITIVE = re.compile(r"\bgit\b[^\n]*\b(commit|push|merge|pull|rebase|cherry-pick|reset|clean|branch|stash)(?![\w-])|"
-                       r"\bgh\s+pr\b|\bcouncil\b[^\n]*\b(approve|confirm-brief)\b|deployment/")
+                       r"\bgh\s+pr\b|\bcouncil\b[^\n]*\b(approve|confirm-brief)\b|deployment/|"
+                       r"deploy\.sh\b[^\n]*\b(commit|merge|push|resolve-done)\b")
 # git options that take a separate value, per subcommand (so values are not mistaken for branches).
 VALUE_OPTS = {
     "merge": {"-m", "-F", "-s", "-X", "--strategy", "--strategy-option", "--message", "--file", "--into-name", "-S", "--gpg-sign"},
@@ -59,9 +74,22 @@ VALUE_OPTS = {
 def cfg() -> dict:
     try:
         return hq.load_config()
-    except Exception:
+    except Exception:  # broken config: strictest defaults, nothing is routine
         return {"protected_branches": ["develop", "main", "master", "production"],
-                "deployment_branch_prefix": "deployment/"}
+                "deployment_branch_prefix": "deployment/", "repos": {},
+                "autonomy": {"auto_commit": False, "auto_push": False, "auto_pr_create": False, "auto_deploy_envs": []}}
+
+
+def is_company_repo(cwd: Path, c: dict) -> bool:
+    return (hq.canonical_repo_name(cwd) or "") in c.get("repos", {})
+
+
+def secret_in(arg: str) -> str | None:
+    """A secret file named by this argument (also inside `@.env`, `<.env`, `HEAD:.env` or inline code)."""
+    for m in SECRET_MENTION.finditer(arg):
+        if hq.is_secret_path(m.group(0)):
+            return m.group(0)
+    return None
 
 
 class Unparseable(Exception):
@@ -74,6 +102,39 @@ class ShellAlias(Unparseable):
 
 # --------------------------------------------------------------------------- command splitting
 
+HEREDOC = re.compile(r"<<(-?)\s*(['\"]?)([A-Za-z_][\w.-]*)\2")
+
+
+class HeredocScript(Exception):
+    """A here-document fed to an interpreter mentions git/PR/deploy operations: the guard cannot judge it."""
+
+
+def strip_heredocs(command: str) -> str:
+    """Drop here-document bodies, which are data for the program, not shell commands (`python3 - <<EOF`,
+    `git commit -F - <<EOF`). A body fed to a shell (`bash <<EOF`) stays and is checked line by line.
+    A body fed to an interpreter that mentions git/PR/deploy operations raises HeredocScript (-> ask)."""
+    lines, out, i = command.split("\n"), [], 0
+    while i < len(lines):
+        line = lines[i]
+        out.append(line)
+        m = HEREDOC.search(line)
+        i += 1
+        if not m:
+            continue
+        head = re.split(r"[;&|(]", line[:m.start()])[-1].split()
+        prog = os.path.basename(unwrap(head)[0]) if unwrap(head) else ""
+        body = []
+        while i < len(lines) and (lines[i].lstrip("\t") if m.group(1) else lines[i]) != m.group(3):
+            body.append(lines[i])
+            i += 1
+        i += 1  # the terminator line
+        if prog in SHELLS or prog == "eval":
+            out.extend(body)
+        elif prog != "git" and SENSITIVE.search("\n".join(body)):
+            raise HeredocScript(f"a here-document script for '{prog or '?'}' mentions git/PR/deploy operations")
+    return "\n".join(out)
+
+
 def split_segments(command: str) -> list[list[str]]:
     """Split a shell command into simple commands (on newlines, ; && || | & and parentheses).
 
@@ -82,7 +143,7 @@ def split_segments(command: str) -> list[list[str]]:
     Raises Unparseable on broken quoting.
     """
     segs: list[list[str]] = []
-    for line in command.splitlines():
+    for line in strip_heredocs(command).splitlines():
         try:
             lexer = shlex.shlex(line, posix=True, punctuation_chars=";&|()")
             lexer.whitespace_split = True
@@ -210,12 +271,94 @@ def push_targets(cwd: Path, remote: str | None, refspecs: list[str], branch: str
     return [(branch or "HEAD", bare(dest.split("/", 1)[1] if "/" in dest else (dest or branch)))]
 
 
+def gate_approved(cwd: Path, branch: str, rev: str) -> bool:
+    """A council task tracks `branch` and its Gate #2 approved exactly the code at `rev` (the user already decided)."""
+    repo_name = hq.canonical_repo_name(cwd)
+    tasks = hq.tasks_tracking(repo_name, branch) if repo_name and branch else []
+    if not tasks or any(t.corrupt for t in tasks):
+        return False
+    return all(t.gate_state("release", code_override={repo_name: hq.code_fingerprint(cwd, t.base, rev=rev)})
+               == "APPROVED" for t in tasks)
+
+
+def merging(cwd: Path) -> bool:
+    return bool(hq.git(cwd, "rev-parse", "--verify", "--quiet", "MERGE_HEAD"))
+
+
+def deploy_env_is_routine(branch: str, c: dict) -> bool:
+    envs = hq.autonomy(c).get("auto_deploy_envs", [])
+    return bare(branch) in {c["deployment_branch_prefix"] + e for e in envs}
+
+
+def risk_of(cwd: Path, rev: str, c: dict) -> list[str]:
+    """Reasons why shipping rev needs the user ([] = routine). Gate #2 approval of that exact code counts as consent."""
+    if gate_approved(cwd, bare(rev), rev):
+        return []
+    try:
+        return hq.change_risk(cwd, rev, c.get("default_base", "develop"), hq.canonical_repo_name(cwd))
+    except Exception as e:  # cannot judge -> not routine
+        return [f"cannot assess the change ({e})"]
+
+
+def deploy_merge(cwd: Path, c: dict, dst: str, sources: list[str]) -> tuple[str, str]:
+    """Merging release branch(es) into a deployment branch."""
+    for s in sources:
+        reason = release_gate_block(cwd, bare(s), s)
+        if reason:
+            return "deny", "Deploy blocked. " + reason
+    if not sources:
+        return "ask", f"DEPLOY: merge into {dst} without a named source branch: the user confirms."
+    if not deploy_env_is_routine(dst, c):
+        return "ask", f"DEPLOY into {dst}: not a routine environment (autonomy.auto_deploy_envs). The user confirms."
+    reasons = [f"{s}: {r}" for s in sources for r in risk_of(cwd, s, c)]
+    if reasons:
+        return "ask", f"DEPLOY {', '.join(sources)} -> {dst} may change existing behaviour: " + "; ".join(reasons)
+    return "allow", f"routine DEPLOY {', '.join(sources)} -> {dst}: small, mostly additive change (autonomy policy)."
+
+
+def deploy_push(cwd: Path, c: dict, remote: str, src: str, dst: str) -> tuple[str, str]:
+    """Pushing a deployment branch: routine only if every new commit is a clean merge of a routine branch."""
+    if not deploy_env_is_routine(dst, c):
+        return "ask", f"DEPLOY push to {dst}: not a routine environment (autonomy.auto_deploy_envs). The user confirms."
+    if not hq.git(cwd, "rev-parse", "--verify", "--quiet", src):
+        return "ask", f"DEPLOY push to {dst}: cannot resolve '{src}' here. The user confirms."
+    remote_ref = f"refs/remotes/{remote}/{dst}"
+    if not hq.git(cwd, "rev-parse", "--verify", "--quiet", remote_ref):
+        return "ask", f"DEPLOY push to {dst}: {remote}/{dst} is unknown here (first push or not fetched). The user confirms."
+    lines = hq.git(cwd, "rev-list", "--first-parent", "--parents", f"{remote_ref}..{src}").splitlines()
+    reasons: list[str] = []
+    for line in lines:
+        sha, *parents = line.split()
+        if len(parents) < 2:
+            reasons.append(f"{sha[:9]} is a direct commit on the deployment branch, not a merge")
+            continue
+        # What a plain merge would produce (exit 1 = conflicts; its tree then has conflict markers).
+        mt = hq.run(["git", "-C", str(cwd), "merge-tree", "--write-tree", parents[0], parents[1]])
+        clean = mt.stdout.split("\n", 1)[0].strip() if mt.returncode in (0, 1) else ""
+        if mt.returncode == 1 or (clean and clean != hq.git(cwd, "rev-parse", f"{sha}^{{tree}}")):
+            reasons.append(f"merge {sha[:9]} contains a hand/AI conflict resolution")
+        reasons += [f"{parents[1][:9]}: {r}" for r in risk_of(cwd, parents[1], c)]
+    if reasons:
+        return "ask", f"DEPLOY push to {dst} needs your confirmation: " + "; ".join(reasons)
+    return "allow", f"routine DEPLOY push to {dst} ({len(lines)} new commit(s), clean merges of routine changes)."
+
+
 def check_git(sub: str, args: list[str], cwd: Path, c: dict, branch: str) -> tuple[str, str] | None:
     """`branch` is the branch the command will run on (tracks an earlier `git checkout` in the same line)."""
     flags, pos, rest = split_args(sub, args)
+    pol = hq.autonomy(c)
+    protected = set(c["protected_branches"])
 
     if sub == "commit":
-        return "ask", f"git commit on '{branch or '?'}': the user confirms every commit."
+        if is_deploy_branch(branch, c):
+            if merging(cwd):
+                return "ask", f"DEPLOY: committing a merge-conflict resolution on {branch}. The user confirms."
+            return "ask", f"Direct commit on deployment branch {branch}: code belongs on the release branch. The user confirms."
+        if merging(cwd):
+            return "ask", f"git commit of a merge-conflict resolution on '{branch or '?'}': the user confirms."
+        if not branch or branch in protected or not pol.get("auto_commit"):
+            return "ask", f"git commit on '{branch or 'detached HEAD'}': the user confirms."
+        return "allow", f"routine commit on {branch} (autonomy policy)."
 
     if sub in ("merge", "pull", "rebase", "cherry-pick"):
         sources = pos[1:] if sub == "pull" else pos
@@ -224,9 +367,13 @@ def check_git(sub: str, args: list[str], cwd: Path, c: dict, branch: str) -> tup
                             "release branch -> deployment/*. Bring updates from develop instead.")
         if sub == "rebase" and is_deploy_branch(branch, c):
             return "deny", "Refused: never rebase a deployment branch."
-        if is_deploy_branch(branch, c) and sub in ("merge", "pull", "cherry-pick"):
-            return "ask", f"DEPLOY: {sub} into {branch}. The user confirms every deploy step."
-        return None
+        if not is_deploy_branch(branch, c):
+            return None
+        if sub == "pull" and all(bare(s) == bare(branch) for s in sources):
+            return "allow", f"updating {branch} from its own remote."
+        if sub == "cherry-pick":
+            return "ask", f"DEPLOY: cherry-pick into {branch}. The user confirms."
+        return deploy_merge(cwd, c, branch, sources)
 
     if sub == "push":
         remote = pos[0] if pos else None
@@ -235,20 +382,32 @@ def check_git(sub: str, args: list[str], cwd: Path, c: dict, branch: str) -> tup
         if "--all" in flags or "--mirror" in flags:
             return "ask", "git push --all/--mirror pushes many branches: the user confirms."
         targets = push_targets(cwd, remote, pos[1:], branch)
-        protected = set(c["protected_branches"])
         bad = [d for _, d in targets if d in protected]
         if bad:
-            return "deny", f"Refused: direct push to {', '.join(bad)}. Open a PR instead."
-        for src, _dst in targets:
-            if not is_deploy_branch(src, c):
-                reason = release_gate_block(cwd, bare(src), src)
-                if reason:
-                    return "deny", reason
+            if is_company_repo(cwd, c):
+                return "deny", f"Refused: direct push to {', '.join(bad)}. Open a PR instead."
+            return "ask", f"push to {', '.join(bad)} of a non-company repo: the user confirms."
+        for src, dst in targets:
+            for b in {bare(src), dst} - {""}:
+                if not is_deploy_branch(b, c):
+                    reason = release_gate_block(cwd, b, src)
+                    if reason:
+                        return "deny", reason
         force = any(f in ("-f", "--force", "--force-with-lease", "--force-if-includes") for f in flags) or \
             any(r.startswith("+") for r in pos[1:])
-        kind = "DEPLOY push" if any(is_deploy_branch(d, c) for _, d in targets) else "git push"
-        dests = ", ".join(d for _, d in targets)
-        return "ask", f"{kind} to {dests}{' (FORCE)' if force else ''}: the user confirms every push."
+        if force:
+            return "ask", f"FORCE push to {', '.join(d for _, d in targets)}: rewrites remote history. The user confirms."
+        worst: tuple[str, str] | None = None
+        for src, dst in targets:
+            if is_deploy_branch(dst, c):
+                r = deploy_push(cwd, c, remote or "origin", src, dst)
+            elif pol.get("auto_push"):
+                r = ("allow", f"routine push of {dst} (autonomy policy).")
+            else:
+                r = ("ask", f"git push to {dst}: the user confirms.")
+            if worst is None or RANK[r[0]] > RANK[worst[0]]:
+                worst = r
+        return worst
 
     if sub in ("checkout", "switch"):
         target = new_branch(sub, args)
@@ -287,12 +446,42 @@ def new_branch(sub: str, args: list[str]) -> str | None:
     return pos[0]
 
 
+def check_deploy_script(args: list[str], cwd: Path, c: dict, branches: dict) -> tuple[str, str] | None:
+    """The company deploy skill's script runs git for the agent: judge it like the git commands it runs."""
+    key = str(cwd)
+    if key not in branches:
+        branches[key] = hq.current_branch(cwd) if hq.is_git_repo(cwd) else ""
+    sub = args[0] if args else ""
+    if sub == "commit":
+        return check_git("commit", ["-m", "msg"], cwd, c, branches[key])
+    if sub == "resolve-done":
+        return "ask", "deploy.sh resolve-done commits a merge-conflict resolution chosen by the AI. The user confirms."
+    if sub == "merge" and len(args) >= 3:
+        src, dst = args[1], args[2]
+        branches[key] = bare(dst)
+        return check_git("merge", [src], cwd, c, bare(dst))
+    if sub == "push":
+        worst = None
+        for b in args[1:]:
+            r = check_git("push", ["origin", b], cwd, c, b)
+            if r and (worst is None or RANK[r[0]] > RANK[worst[0]]):
+                worst = r
+        return worst
+    if sub == "sync-develop":
+        branches[key] = "develop"
+    return None
+
+
 def check_segment(tokens: list[str], cwd: Path, c: dict, branches: dict, depth: int) -> tuple[str, str] | None:
     """`branches` maps a checkout dir -> the branch it is on at this point of the command line."""
     tokens = unwrap(tokens)
     if not tokens:
         return None
     prog = os.path.basename(tokens[0])
+    if prog in SHELLS and len(tokens) > 1 and os.path.basename(tokens[1]) == "deploy.sh":
+        tokens, prog = tokens[1:], "deploy.sh"
+    if prog == "deploy.sh":
+        return check_deploy_script(tokens[1:], cwd, c, branches)
 
     if prog in SHELLS or prog == "eval":
         inner = None
@@ -309,10 +498,17 @@ def check_segment(tokens: list[str], cwd: Path, c: dict, branches: dict, depth: 
                 raise Unparseable("nested shells")
             return decide_line(inner, cwd, c, branches, depth + 1)
 
-    if prog in READERS:
-        for arg in tokens[1:]:
-            if not arg.startswith("-") and hq.is_secret_path(arg.strip("'\"")):
-                return "deny", f"Refused: reading secret file '{arg}'. Ask the user for the specific value instead."
+    # Secrets: `< .env` with any program; readers/interpreters/senders naming a secret; copies of a secret.
+    for i, arg in enumerate(tokens[1:], 1):
+        if (arg == "<" and i + 1 < len(tokens) and secret_in(tokens[i + 1])) or (arg.startswith("<") and secret_in(arg)):
+            return "deny", "Refused: redirecting a secret file into a command. Ask the user for the specific value instead."
+    checked = tokens[1:-1] if prog in COPIERS else tokens[1:] if prog in READERS else []
+    if prog == "git" and len(tokens) > 1 and any(t in GIT_READERS for t in tokens[1:3]):
+        checked = tokens[2:]
+    for arg in checked:
+        hit = secret_in(arg)
+        if hit:
+            return "deny", f"Refused: reading secret file '{hit}'. Ask the user for the specific value instead."
 
     if prog == "git":
         sub, args, gcwd = parse_git(tokens, cwd)
@@ -326,8 +522,13 @@ def check_segment(tokens: list[str], cwd: Path, c: dict, branches: dict, depth: 
                 branches[key] = bare(target)
         return result
 
-    if prog == "gh" and len(tokens) >= 3 and tokens[1] == "pr" and tokens[2] in ("create", "merge", "close", "ready"):
-        return "ask", f"gh pr {tokens[2]}: the user confirms PR actions."
+    if prog == "gh" and len(tokens) >= 3 and tokens[1] == "pr":
+        if tokens[2] in ("create", "ready", "edit", "comment"):
+            if hq.autonomy(c).get("auto_pr_create"):
+                return "allow", f"routine gh pr {tokens[2]} (autonomy policy; merging a PR still asks)."
+            return "ask", f"gh pr {tokens[2]}: the user confirms PR actions."
+        if tokens[2] in ("merge", "close"):
+            return "ask", f"gh pr {tokens[2]}: the user confirms."
 
     joined = " ".join(tokens)
     if re.search(r"council(\.py|\.sh|\.ps1)?\b", joined) and re.search(r"\b(approve|confirm-brief)\b", joined):
@@ -357,6 +558,8 @@ def decide(command: str, cwd: Path) -> tuple[str, str] | None:
         best = decide_line(command, cwd, c, {})
     except ShellAlias as e:
         return "ask", f"{e}. The user confirms."
+    except HeredocScript as e:
+        return "ask", f"Could not analyse this command safely ({e}). The user confirms."
     except Unparseable as e:
         if SENSITIVE.search(command):
             return "ask", f"Could not analyse this command safely ({e}); it touches git/PR/gates, so the user confirms."
@@ -374,7 +577,8 @@ def decide(command: str, cwd: Path) -> tuple[str, str] | None:
 
 CATEGORIES = [  # (keyword in the reason, category) for the decision log: first match wins
     ("one-way", "reverse-deploy"), ("direct push", "protected-push"), ("release gate", "release-gate"),
-    ("Starting a deploy", "release-gate"), ("secret", "secret-read"), ("DEPLOY", "deploy"),
+    ("Starting a deploy", "release-gate"), ("secret", "secret-read"), ("conflict resolution", "conflict"),
+    ("FORCE", "force-push"), ("DEPLOY", "deploy"),
     ("push", "push"), ("commit", "commit"), ("gh pr", "pull-request"), ("approval", "gate-approval"),
     ("migration", "migration"), ("analyse", "unparseable"), ("alias", "unparseable"), ("substitution", "unparseable"),
     ("Guard error", "guard-error"), ("internal error", "guard-error"), ("reset --hard", "destructive"),
@@ -435,7 +639,11 @@ def sessionstart(payload: dict) -> dict | None:
         except Exception:
             stage, todo = "?", f"council next --task-id {t.id}"
         notes.append(f"Council task {t.id} ({t.meta.get('title', '')}) covers this repo: stage {stage}. Next: {todo}")
-    notes.append("House rule: every git commit, push, deploy merge and PR is confirmed by the user first.")
+    notes.append("House rule (autonomy policy): routine commit, push of feature/release branches, PR creation and deploys "
+                 "to deployment/dev|mia|map-stag run without asking. The guard asks the user when a deploy can change "
+                 "existing behaviour (sensitive paths, deleted files, many rewritten lines, AI conflict resolution) and "
+                 "for gates, migrations, PR merges, force push and destructive git. Protected branches and reverse "
+                 "deploys are refused. Report what you shipped in your summary.")
     return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "\n".join(notes)}}
 
 

@@ -20,6 +20,6 @@ Payroll and tax defects create immediate financial and legal incidents in every 
 4. **Mandatory xUnit Characterization Test First:**
    - Reuse the in-memory stub patterns of `HRForte.Service.Philippines.Tests` (`WhTaxService`), `HRForte.Service.Thailand.Tests` (`THSpecialRunProjection`) and `HRForte.Service.Taiwan.Tests` (`TWInsuranceService` golden scenarios).
    - Test projects exist for BR, CR, EC, HK, ID, MY, PH, TW, TH (+ `HRForte.Service2.Tests`, `HRForte.Tests`), but coverage inside them is partial: check that the code you touch is really exercised.
-   - **No test project** for VN, SG, KH and Generic: pin current behaviour + the bug case before editing; adding a new test project changes the solution, so ask the user first.
+   - **No test project** for VN, KH and Generic (SG has `HRForte.Service.Singapore.Tests`): pin current behaviour + the bug case before editing; adding a new test project changes the solution, so ask the user first.
    - Edit the active runner (`PayrollRunner{CC}2.cs` where it exists), never the legacy copy under `_Excluded/`.
 5. **Status Lock Guard:** Respect `Constants.cs` lifecycle (`STATUS_DRAFT=0` through `STATUS_LOCK=9`) — never mutate locked payroll records.

@@ -16,8 +16,10 @@ có sẵn trong file đó nhưng đang `enabled: false`; đổi thành `true` n�
 **Đọc `docs/ARCHITECTURE.md`** để hiểu flow, bản đồ code và lý do gate không thể bị lách.
 
 ## Quy tắc vàng (có cơ chế chặn thật)
-1. **Mọi `git commit`, `git push`, deploy (merge vào `deployment/*`) và `gh pr create` đều do Claude Code làm và
-   hỏi anh trước.** Codex/agy bị chính CLI của chúng chặn các lệnh này và bàn giao lại cho Claude Code.
+1. **Việc thường ngày tự chạy, việc rủi ro mới hỏi anh** (`config/repos.json` "autonomy"): commit, push nhánh
+   feature/release, tạo PR, deploy dev/mia/map-stag của thay đổi nhỏ chạy không hỏi. Hỏi khi deploy có thể đổi
+   hành vi cũ (migration, entity, auth, payroll, dependency, CI, xoá file, sửa nhiều dòng code cũ), khi AI tự giải
+   conflict, force push, merge PR, gate, migration. Kiểm tra trước: `council risk --repo <repo> --rev <branch>`.
 2. **2 human gate**: plan (Gate 1) và release (Gate 2). Chỉ anh duyệt được. Approval gắn sha256, nên sửa plan
    hoặc code sau khi duyệt thì approval thành STALE. Khi push, guard so **commit được push** với code đã duyệt.
    Kết quả `--dry-run` không bao giờ được tính là bằng chứng cho Gate 2.
@@ -67,7 +69,7 @@ council verify -t CU-86eq12345         # check không sửa file, ghi exit code 
 council review -t CU-86eq12345 --author claude    # codex + agy review song song
 council triage -t CU-86eq12345 --id R1-1 --status fixed
 council approve -t CU-86eq12345 --gate release    # HUMAN GATE 2
-#   commit / push / deploy / PR: từng lệnh sẽ hỏi anh
+#   commit / push / deploy / PR: tự chạy (Gate 2 đã duyệt đúng code này), rồi báo lại anh
 council close  -t CU-86eq12345         # sau khi điền 07-retro.md
 council status                         # mọi task, stage, gate, CRITICAL đang mở
 council stats                          # model nào bắt bug thật (precision theo triage)
@@ -84,15 +86,17 @@ Tự làm tay: `council init --repos hr-leave-module --request "Thêm cột OT v
 Có task ClickUp: nhờ Claude đọc bằng ClickUp connector, hoặc đặt `CLICKUP_API_TOKEN` rồi dùng `--clickup`.
 
 ### Ai làm gì
-- **Claude Code**: điều phối, code, và là **người duy nhất commit / push / deploy / tạo PR** (hook hỏi anh từng lệnh).
-- **Codex, agy**: nghiên cứu, phản biện, review, có thể code; không commit/push (CLI của chúng chặn) mà bàn giao lại.
+- **Claude Code**: điều phối, code, commit / push / deploy / tạo PR theo chính sách tự động (guard hỏi khi rủi ro).
+- **agy**: nghiên cứu, làm lead, code; được commit / push / deploy dev-mia-map-stag **khi anh cho phép** trong phiên agy
+  (agy hỏi anh từng lệnh); không bao giờ push nhánh bảo vệ, force push hay merge PR (CLI chặn).
+- **Codex**: phản biện, review, có thể code; không ship (CLI chặn) mà bàn giao cho Claude Code.
 - Model hết quota: model kế tiếp trong chuỗi làm thay tự động (xem `docs/ARCHITECTURE.md` mục 7).
 Windows: thay `council` bằng `.\_ai-hq\scripts\council.ps1`.
 
 Hotfix: `--mode hotfix` (tự chọn lane H: không research, debate ngắn, vẫn 2 reviewer và vẫn đủ 2 gate).
 
 ## Đồng bộ giữa 2 máy
-- Sửa skill/role/script ở máy A: commit và push `_ai-hq` (repo cá nhân, sau khi anh duyệt).
+- Sửa skill/role/script ở máy A: commit và push `_ai-hq` (repo cá nhân; push lên `main` của repo này guard vẫn hỏi).
 - Máy B: `git pull` rồi `./scripts/sync-skills.sh` (hoặc `bootstrap-machine` nếu có thay đổi guard).
 - `tasks/` bị `.gitignore`: spec ClickUp và diff công ty không bao giờ lên GitHub cá nhân. Muốn chuyển task dở dang
   sang máy khác thì dùng skill `session-handoff`.

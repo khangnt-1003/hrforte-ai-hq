@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import io
 import json
+import sys
 import unittest
+from unittest import mock
 from contextlib import redirect_stderr, redirect_stdout
 
 from helpers import TempWorkspace, make_repo, sh
@@ -58,8 +60,12 @@ class FakeWorld(unittest.TestCase):
 
         models.call_model = fake_call_model
         council.run_check = fake_run_check
+        # Never wait for typed input, even when the suite runs in a real terminal.
+        self._stdin = mock.patch.object(sys, "stdin", io.StringIO())
+        self._stdin.start()
 
     def tearDown(self):
+        self._stdin.stop()
         models.call_model, council.run_check = self._saved
         self.ctx.__exit__(None, None, None)
 
@@ -132,7 +138,18 @@ class CouncilFlow(FakeWorld):
         self.assertEqual(rc, 2)
         self.assertIn("CRITICAL", out)
 
+        # Marking it fixed without changing the code must not open Gate #2.
         self.assertEqual(run("triage", "-t", "CU-1", "--id", "R1-1", "--status", "fixed")[0], 0)
+        self.assertEqual(council.next_step(hq.Task("CU-1"))[0], "5-fix")
+        rc, out = run("approve", "-t", "CU-1", "--gate", "release", "--yes")
+        self.assertEqual(rc, 2)
+        self.assertIn("has not changed since it was reported", out)
+        # Real fix: change, verify, review again (reviewers now approve).
+        (self.repo / "src" / "a.ts").write_text("export const a = 2; // tenant filter\n")
+        self.assertEqual(run("verify", "-t", "CU-1")[0], 0)
+        for model in ("codex", "agy"):
+            self.answers[("review-r2", model)] = review_answer("APPROVED", [])
+        self.assertEqual(run("review", "-t", "CU-1", "--author", "claude")[0], 0)
         self.assertEqual(council.next_step(hq.Task("CU-1"))[0], "6-release-gate")
         rc, out = run("approve", "-t", "CU-1", "--gate", "release", "--yes")
         self.assertEqual(rc, 0, out)
@@ -147,7 +164,7 @@ class CouncilFlow(FakeWorld):
         self.assertEqual(hq.Task("CU-1").gate_state("release"), "STALE")
 
         # Reopening the CRITICAL invalidates the release approval too.
-        (self.repo / "src" / "a.ts").write_text("export const a = 2;\n")
+        (self.repo / "src" / "a.ts").write_text("export const a = 2; // tenant filter\n")
         self.assertEqual(hq.Task("CU-1").gate_state("release"), "APPROVED")
         run("triage", "-t", "CU-1", "--id", "R1-1", "--status", "confirmed")
         self.assertEqual(hq.Task("CU-1").gate_state("release"), "STALE")
@@ -349,6 +366,108 @@ class VerifyPlanning(FakeWorld):
         self.assertEqual(len(merged), 2)
         self.assertEqual(merged[0]["severity"], "CRITICAL")
         self.assertEqual(merged[0]["reporters"], ["claude", "codex"])
+
+    def test_merge_findings_across_rounds(self):
+        f = lambda title, line=10: {"severity": "CRITICAL", "repo": "r", "file": "f.ts", "line": line,
+                                    "title": title, "reporters": ["codex"]}
+        r1 = council.merge_findings([], [f("Missing tenant filter"), f("Race on save", 40)], 1, {"r": "fp1"})
+        self.assertEqual(r1[0]["code"], "fp1")
+        r1[0]["status"], r1[1]["status"] = "false_positive", "fixed"
+        r2 = council.merge_findings(r1, [f("Missing tenant filter"), f("Race on save", 41), f("New bug", 90)], 2,
+                                    {"r": "fp2"})
+        self.assertEqual(len(r2), 3)  # nothing duplicated
+        self.assertEqual(r2[0]["status"], "false_positive")  # triaged: stays closed
+        self.assertEqual(r2[1]["status"], "open")  # "fixed" but reported again: fix not effective
+        self.assertIn("round 2", r2[1]["note"])
+        self.assertEqual(r2[2]["id"], "R2-1")
+
+    def test_critical_dismissal_needs_a_reason(self):
+        self.to_implemented()
+        run("verify", "-t", "CU-1")
+        finding = {"severity": "CRITICAL", "repo": "hr-leave-module", "file": "src/a.ts", "line": 1, "title": "x"}
+        self.answers[("review-r1", "codex")] = review_answer("CHANGES_REQUESTED", [finding])
+        run("review", "-t", "CU-1", "--author", "claude")
+        rc, out = run("triage", "-t", "CU-1", "--id", "R1-1", "--status", "wontfix")
+        self.assertEqual(rc, 2)
+        self.assertIn("--note", out)
+        self.assertEqual(run("triage", "-t", "CU-1", "--id", "R1-1", "--status", "false_positive",
+                             "--note", "guarded by CompanyGuard at a.ts:3")[0], 0)
+
+    def test_review_prompt_has_brief_previous_findings_and_latest_verify_only(self):
+        self.to_implemented()
+        run("verify", "-t", "CU-1")
+        run("verify", "-t", "CU-1")
+        t = hq.Task("CU-1")
+        hq.write(t.path("findings.json"), json.dumps({"findings": [
+            {"id": "R1-1", "severity": "WARNING", "status": "wontfix", "repo": "hr-leave-module", "file": "src/a.ts",
+             "line": 1, "title": "Old naming", "note": "legacy"}]}))
+        prompt = council.review_prompt(t, "claude", "codex", {}, {"hr-leave-module": "criteria: api-compat"})
+        self.assertIn("Problem: OT rounding is wrong.", prompt)
+        self.assertIn("R1-1 [WARNING/wontfix]", prompt)
+        self.assertIn("criteria: api-compat", prompt)
+        self.assertEqual(prompt.count("### Verification run"), 1)
+        self.assertIn("1 older verification run(s) omitted", prompt)
+        self.assertIn("AGENTS.md", prompt)
+
+    def test_update_task_and_per_repo_branches(self):
+        other = make_repo(self.ws, "hrforte-web-app", "feat/web")
+        rc, out = run("init", "-t", "CU-7", "--title", "x", "--repos", "hr-leave-module,hrforte-web-app",
+                      "--branch", "hr-leave-module=feat/CU-1,hrforte-web-app=feat/web")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(hq.Task("CU-7").meta["branches"], {"hr-leave-module": "feat/CU-1", "hrforte-web-app": "feat/web"})
+        self.assertEqual(run("init", "-t", "CU-8", "--repos", "hr-leave-module", "--branch", "nope=feat/x")[0], 2)
+        t = hq.Task("CU-7")
+        t.meta["gates"] = {"plan": {"files": {}}}
+        t.save()
+        rc, out = run("update", "-t", "CU-7", "--add-repo", "time-tracker-api", "--lane", "L",
+                      "--branch", "time-tracker-api=feat/tt")
+        self.assertEqual(rc, 0, out)
+        t = hq.Task("CU-7")
+        self.assertIn("time-tracker-api", t.repos)
+        self.assertEqual(t.meta["lane"], "L")
+        self.assertEqual(t.meta["branches"]["time-tracker-api"], "feat/tt")
+        self.assertEqual(t.meta["gates"], {})  # the plan did not cover the new repo
+
+    def test_risk_command(self):
+        (self.repo / "src" / "b.ts").write_text("export const b = 1;\n")
+        sh(self.repo, "git", "add", "-A")
+        sh(self.repo, "git", "commit", "-qm", "b")
+        self.assertEqual(run("risk", "--repo", "hr-leave-module")[0], 0)
+        (self.repo / "package.json").write_text("{}\n")
+        sh(self.repo, "git", "add", "-A")
+        sh(self.repo, "git", "commit", "-qm", "dep")
+        rc, out = run("risk", "--repo", "hr-leave-module")
+        self.assertEqual(rc, 3)
+        self.assertIn("package.json", out)
+
+    def test_verify_compares_errors_with_the_fork_point(self):
+        """A changed signature that breaks an untouched caller must FAIL, old errors must not."""
+        cfg = hq.load_config()
+        cfg["repos"]["hr-leave-module"]["checks"] = [{"id": "typecheck", "cmd": "tsc", "baseline": True}]
+        old = "src/legacy.ts(1,1): error TS2322: old problem\n"
+        outputs = {"base": old, "work": old}
+
+        def fake(argv, cwd, timeout_s):
+            text = outputs["base" if "baselines" in str(cwd) else "work"]
+            return (2 if text else 0), text
+
+        self.to_implemented()
+        with mock.patch.object(hq, "load_config", return_value=cfg), mock.patch.object(council, "run_check", fake):
+            rc, out = run("verify", "-t", "CU-1")
+            self.assertEqual(rc, 0, out)
+            self.assertIn("PRE-EXISTING", out)
+            outputs["work"] = old + "src/caller.ts(9,3): error TS2554: Expected 2 arguments, but got 1.\n"
+            rc, out = run("verify", "-t", "CU-1")
+            self.assertEqual(rc, 1, out)
+            self.assertIn("src/caller.ts", out)
+        self.assertEqual(len(list((hq.tasks_root() / "_state" / "baselines").glob("*.json"))), 1)  # cached
+
+    def test_baseline_judging_with_fork_point_errors(self):
+        base = {"src/old.ts|TS2322: x"}
+        same = "src/old.ts(9,1): error TS2322: x\n"  # moved line: still the same error
+        new = same + "src/caller.ts(2,2): error TS2554: Expected 2 arguments\n"
+        self.assertEqual(council.judge(2, same, self.repo, {"src/a.ts"}, True, base)[0], "PRE-EXISTING")
+        self.assertEqual(council.judge(2, new, self.repo, {"src/a.ts"}, True, base)[0], "FAIL")
 
 
 if __name__ == "__main__":

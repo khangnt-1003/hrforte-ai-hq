@@ -19,7 +19,7 @@ dotnet test HRForte.Service.Philippines.Tests/HRForte.Service.Philippines.Tests.
 ```
 
 Test projects: `HRForte.Service.{Brazil,CostaRica,Ecuador,Hongkong,Indonesia,Malaysia,Philippines,Taiwan,Thailand}.Tests`,
-`HRForte.Service2.Tests`, `HRForte.Tests`. No test project yet: Vietnam, Singapore, Cambodia, Generic.
+`HRForte.Service2.Tests`, `HRForte.Tests`. No test project yet: Vietnam, Cambodia, Generic.
 
 ## Architecture & Module Map
 
@@ -40,7 +40,7 @@ Controller (HRForte.Api2)
 1. **Dual-DB (PostgreSQL + MSSQL):** Controlled by `AppConfiguration:Database` (`"PG"` or `"MSSQL"`). Never hardcode single-DB SQL syntax.
 2. **Multi-Tenant Security:** Every company-scoped query MUST enforce `CompanyID`. Controllers MUST extend `BaseController` and check `AllowView`/`AllowCreate`/`AllowEdit`/`AllowDelete`/`AllowFullAccess` with `_modName`.
 3. **Encrypted Connection Strings:** Connection strings in `appsettings*.json` are AES-encrypted (`DBSTRING_ENCRYPT_KEY`). NEVER store or log plaintext connection strings.
-4. **Payroll Math Safety:** Coverage is partial and Vietnam, Singapore, Cambodia and Generic have no test project. Write an xUnit **characterization test** before modifying statutory/payroll calculation logic (`payroll-statutory-math`). Active runners are `PayrollRunner{CC}2.cs`/`PayrollRunner{CC}.cs`; files under `_Excluded/` are legacy and not compiled.
+4. **Payroll Math Safety:** Coverage is partial and Vietnam, Cambodia and Generic have no test project. Write an xUnit **characterization test** before modifying statutory/payroll calculation logic (`payroll-statutory-math`). Active runners are `PayrollRunner{CC}2.cs`/`PayrollRunner{CC}.cs`; files under `_Excluded/` are legacy and not compiled.
 5. **Multi-Repo Contracts:** When changing DTOs, status codes, or shared DB tables used by `hr-leave-module` (e.g., Dynamic Import DNC schema) or `hrforte-web-app`, load `cross-repo-contract`.
 
 ## Load These Skills When Relevant

@@ -1,5 +1,5 @@
 {
-  "$comment": "Single source of truth for which repos _ai-hq manages and how each one is verified. Paths are relative to the workspace (the folder that contains _ai-hq). Commands must NEVER modify files: no --write / --fix. A check with baseline=true runs on the whole repo but only FAILS if an error is in a changed file (old errors are reported as PRE-EXISTING).",
+  "$comment": "Single source of truth for which repos _ai-hq manages and how each one is verified. Paths are relative to the workspace (the folder that contains _ai-hq). Commands must NEVER modify files: no --write / --fix. A check with baseline=true runs on the whole repo; when it fails, council runs the same check on the fork point (cached) and only errors that already exist there count as PRE-EXISTING: any new error FAILS, also in an untouched caller.",
   "workspace": "..",
   "protected_branches": [
     "develop",
@@ -13,6 +13,22 @@
     "mia",
     "map-stag"
   ],
+  "default_base": "develop",
+  "autonomy": {
+    "$comment": "The user's rule (2026-12-16): routine work runs without asking; ask only when a change can alter existing behaviour or is hard to undo. Enforced by hooks/guard.py for Claude Code; agy checks `council risk` before deploying. Risky = a path below matches, an existing file is deleted, more than max_removed_lines lines of existing code (tests/docs excluded) are removed/rewritten, or more than max_files files change. Council Gate #2 approval of the exact code counts as consent. Set a flag to false to be asked again. A repo may add its own regexes in repos.<name>.risk_paths.",
+    "auto_commit": true,
+    "auto_push": true,
+    "auto_pr_create": true,
+    "auto_deploy_envs": [
+      "dev",
+      "mia",
+      "map-stag"
+    ],
+    "risk": {
+      "max_removed_lines": 40,
+      "max_files": 40
+    }
+  },
   "model_timeout_sec": 1800,
   "models": {
     "$comment": "profile = CLI + args (+ model family). role = ordered fallback chain: the first ready profile wins; a quota/rate-limit error cools that profile down for cooldown_minutes (shared by all tasks) and the next one takes over. Critic and reviewers never reuse the architect's / author's profile and prefer another family. agy-claude runs Claude through Antigravity's own quota. Check: `council models`, `council doctor --live`.",
@@ -93,11 +109,12 @@
         },
         {
           "id": "unit-tests",
-          "cmd": "yarn jest --runInBand --findRelatedTests {files}",
+          "cmd": "yarn jest --runInBand --passWithNoTests --findRelatedTests {files}",
           "files": "^src/.*\\.ts$",
           "full_cmd": "yarn test"
         }
-      ]
+      ],
+      "review_detector": "node .agents/skills/hrf-review/scripts/detect.mjs --base {base}"
     },
     "hrf-back-dnc": {
       "enabled": true,
@@ -120,7 +137,9 @@
         "HRForte.Model2",
         "HRForte.Infra2",
         "HRForte.Service2",
-        "HRForte.Service.Generic"
+        "HRForte.Service.Generic",
+        "HRForte.Service.Bootstrap",
+        "HRForte.Worker"
       ],
       "dotnet_shared_tests": [
         "HRForte.Service2.Tests",
@@ -150,7 +169,7 @@
         },
         {
           "id": "unit-tests",
-          "cmd": "yarn jest --findRelatedTests {files}",
+          "cmd": "yarn jest --runInBand --passWithNoTests --findRelatedTests {files}",
           "files": "^src/.*\\.ts$",
           "full_cmd": "yarn test"
         }
@@ -183,12 +202,17 @@
           "when": "^e2e/"
         },
         {
+          "id": "e2e-unit",
+          "cmd": "npm run e2e:unit",
+          "when": "^e2e/(helpers|data)/"
+        },
+        {
           "id": "build-dev",
           "cmd": "npm run build:dev",
           "slow": true
         }
       ],
-      "browser_qa": "Run the affected Playwright project (npm run e2e:<project>) or verify the screen live in a browser: happy path, empty/error state, zero console errors, correct API payloads."
+      "browser_qa": "Run `npm run ui:check` for UI changes and the affected Playwright project (npm run e2e:<project>), or verify the screen live in a browser: happy path, empty/error state, zero console errors, correct API payloads."
     },
     "hr-frontend-app": {
       "enabled": false,

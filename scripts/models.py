@@ -64,12 +64,14 @@ DEFAULTS = {
         "lead": ["agy", "claude", "codex", "agy-claude"],
     },
     "reviewers": ["codex", "agy", "claude", "agy-claude"],
-    "cooldown_minutes": 60,
+    "cooldown_minutes": 60,           # real quota exhaustion
+    "transient_cooldown_minutes": 5,  # overloaded / 429 / rate limit: usually gone in minutes
     "quota_patterns": [
-        r"usage limit", r"rate.?limit", r"quota", r"\b429\b", r"too many requests", r"resource[_ ]exhausted",
-        r"hit your (usage )?limit", r"limit (has been )?reached", r"insufficient_quota", r"credit balance",
-        r"overloaded", r"exceeded your",
+        r"usage limit", r"quota", r"resource[_ ]exhausted", r"hit your (usage )?limit", r"limit (has been )?reached",
+        r"insufficient_quota", r"credit balance", r"exceeded your",
     ],
+    "transient_patterns": [r"rate.?limit", r"\b429\b", r"too many requests", r"overloaded", r"temporarily unavailable",
+                           r"\b503\b", r"try again (in|later)"],
 }
 _lock = threading.Lock()
 
@@ -80,6 +82,10 @@ class ModelError(Exception):
 
 class QuotaError(ModelError):
     """The profile is out of quota / rate limited: cool it down and use the next one."""
+
+    def __init__(self, msg: str, minutes: int | None = None):
+        super().__init__(msg)
+        self.minutes = minutes
 
 
 class NoModelAvailable(Exception):
@@ -100,7 +106,7 @@ def settings() -> dict:
         chain = [chain] if isinstance(chain, str) else list(chain)
         rest = [p for p in DEFAULTS["roles"].get(role, []) if p not in chain]
         out["roles"][role] = chain + (rest if isinstance(roles.get(role), str) else [])
-    for key in ("reviewers", "cooldown_minutes", "quota_patterns"):
+    for key in ("reviewers", "cooldown_minutes", "transient_cooldown_minutes", "quota_patterns", "transient_patterns"):
         if key in user:
             out[key] = user[key]
     return out
@@ -139,10 +145,10 @@ def cooldowns() -> dict:
     return {k: v for k, v in data.items() if isinstance(v, dict) and v.get("until", "") > now}
 
 
-def set_cooldown(name: str, reason: str) -> None:
+def set_cooldown(name: str, reason: str, minutes: int | None = None) -> None:
     with _lock:
         data = cooldowns()
-        until = _dt.datetime.now() + _dt.timedelta(minutes=int(settings()["cooldown_minutes"]))
+        until = _dt.datetime.now() + _dt.timedelta(minutes=int(minutes or settings()["cooldown_minutes"]))
         data[name] = {"until": until.isoformat(timespec="seconds"), "reason": reason[:200]}
         hq.write(state_file(), json.dumps(data, indent=2) + "\n")
 
@@ -204,8 +210,20 @@ def call_model(name: str, argv: list[str], stdin_text: str | None, cwd: Path, ti
 _REAL_CALL_MODEL = call_model
 
 
+def quota_kind(error_text: str) -> str | None:
+    """'quota' (long cooldown), 'transient' (short cooldown) or None. Only the error tail is scanned, so an
+    answer that merely talks about quotas (e.g. reviewing rate-limit code) is never mistaken for one."""
+    tail = error_text[-4000:]
+    st = settings()
+    if any(re.search(pat, tail, re.I) for pat in st["quota_patterns"]):
+        return "quota"
+    if any(re.search(pat, tail, re.I) for pat in st.get("transient_patterns", DEFAULTS["transient_patterns"])):
+        return "transient"
+    return None
+
+
 def looks_like_quota(text: str) -> bool:
-    return any(re.search(pat, text, re.I) for pat in settings()["quota_patterns"])
+    return quota_kind(text) is not None
 
 
 def record(task_id: str, tag: str, name: str, outcome: str, secs: int, note: str = "") -> None:
@@ -242,15 +260,20 @@ def invoke(name: str, prompt: str, task: hq.Task, tag: str, timeout_s: int) -> s
         record(task.id, tag, name, "timeout", int(time.time() - started))
         raise ModelError(f"{name} timed out after {timeout_s}s ({tag}).")
     except OSError as e:
+        record(task.id, tag, name, "error", int(time.time() - started), f"cannot start: {e}")
         raise ModelError(f"{name} could not start: {e}")
     secs = int(time.time() - started)
     hq.write(log_file, f"$ {' '.join(shlex.quote(a) for a in argv)}\nexit={rc} elapsed={secs}s\n\n{raw}")
     hq.write(out_file, text)
     print(f"exit={rc} {secs}s", file=sys.stderr)
     if rc != 0 or len(text.strip()) < 20:
-        if looks_like_quota(raw + text):
-            record(task.id, tag, name, "quota", secs)
-            raise QuotaError(f"{name} is out of quota / rate limited ({tag}). See {log_file}")
+        kind = quota_kind(raw)
+        if kind:
+            st = settings()
+            minutes = st["cooldown_minutes"] if kind == "quota" else st.get("transient_cooldown_minutes", 5)
+            record(task.id, tag, name, "quota" if kind == "quota" else "rate-limited", secs)
+            raise QuotaError(f"{name} is {'out of quota' if kind == 'quota' else 'rate limited / overloaded'} "
+                             f"({tag}); cooling down {minutes} min. See {log_file}", minutes)
         record(task.id, tag, name, "error", secs, f"exit {rc}")
         raise ModelError(f"{name} failed for {tag} (exit {rc}). See {log_file}")
     record(task.id, tag, name, "ok", secs)
@@ -282,7 +305,7 @@ def run_role(role: str, prompt: str, task: hq.Task, tag: str, timeout_s: int, *,
         try:
             text = invoke(name, prompt, task, tag, timeout_s)
         except QuotaError as e:
-            set_cooldown(name, str(e))
+            set_cooldown(name, str(e), e.minutes)
             notes.append(f"{name}: out of quota -> cooled down")
             print(f"    {name} is out of quota; trying the next model for {role}.", file=sys.stderr)
             continue
@@ -331,7 +354,7 @@ def run_reviewers(author: str, n: int, override: list[str] | None, make_prompt, 
                 try:
                     answers[r] = fut.result()
                 except QuotaError as e:
-                    set_cooldown(r, str(e))
+                    set_cooldown(r, str(e), e.minutes)
                     errors[r] = str(e)
                 except ModelError as e:
                     errors[r] = str(e)
