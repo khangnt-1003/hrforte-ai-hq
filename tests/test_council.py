@@ -406,7 +406,7 @@ class VerifyPlanning(FakeWorld):
         self.assertIn("R1-1 [WARNING/wontfix]", prompt)
         self.assertIn("criteria: api-compat", prompt)
         self.assertEqual(prompt.count("### Verification run"), 1)
-        self.assertIn("1 older verification run(s) omitted", prompt)
+        self.assertIn("1 other verification run(s) omitted", prompt)
         self.assertIn("AGENTS.md", prompt)
 
     def test_update_task_and_per_repo_branches(self):
@@ -616,6 +616,92 @@ class VerifyPlanning(FakeWorld):
         self.assertEqual(council.route_skills(skills, "Sửa làm tròn tăng ca trong bảng lương"), ["payroll-statutory-math"])
         self.assertEqual(council.route_skills(skills, "Phân quyền")[0], "est-rbac-ownership")
         self.assertEqual(council.route_skills(skills, "fix the bug"), [])
+
+    def test_reapproving_the_plan_does_not_revive_an_old_release_approval(self):
+        self.reviewed("CU-40", "M", ["codex", "agy"])
+        self.assertEqual(run("approve", "-t", "CU-40", "--gate", "release", "--yes")[0], 0)
+        t = hq.Task("CU-40")
+        t.path("00-brief.md").write_text(hq.read(t.path("00-brief.md")) + "\nNew business rule.\n")
+        self.assertEqual(run("approve", "-t", "CU-40", "--gate", "plan", "--yes")[0], 0)
+        t = hq.Task("CU-40")
+        self.assertEqual(t.gate_state("plan"), "APPROVED")
+        self.assertEqual(t.gate_state("release"), "STALE")  # the guard agrees with `council next`
+        self.assertEqual(council.next_step(t)[0], "5-review")
+
+    def test_missing_evidence_after_release_approval_withdraws_it(self):
+        self.reviewed("CU-41", "M", ["codex", "agy"])
+        self.assertEqual(run("approve", "-t", "CU-41", "--gate", "release", "--yes")[0], 0)
+        t = hq.Task("CU-41")
+        t.meta["verify"].update({"no_tests": ["hr-leave-module:unit-tests"],
+                                 "sensitive": ["hr-leave-module/src/migrations/1.ts"], "at": "later"})
+        t.save()
+        self.assertEqual(hq.Task("CU-41").gate_state("release"), "STALE")
+        log = t.path("04-impl-log.md")
+        log.write_text(hq.read(log) + "\n## Manual Evidence\n- Migration: PASS | migration:run + revert | exit 0\n")
+        self.assertEqual(hq.Task("CU-41").gate_state("release"), "APPROVED")
+
+    def test_manual_evidence_needs_three_real_fields(self):
+        t = hq.Task("CU-42")
+        t.meta = {"taskId": "CU-42", "repos": ["hr-leave-module", "hrforte-web-app"], "lane": "M"}
+        t.path("04-impl-log.md").parent.mkdir(parents=True, exist_ok=True)
+        lines = ["- Browser QA (hrforte-web-app): PASS | TODO | not tested",
+                 "- Browser QA (hrforte-web-app): PASS | /attendance as employee",
+                 "- Browser QA (hrforte-web-app): PASS | ... | n/a",
+                 "- Migration (hr-leave-module): FAIL | ran it | exit 1",
+                 "- Browser QA (hrforte-web-app): PASS | /attendance as employee | 0 console errors",
+                 "- Migration (hr-leave-module): PASS | migration:run then revert | both exit 0"]
+        t.path("04-impl-log.md").write_text("## Manual Evidence\n" + "\n".join(lines) + "\n")
+        self.assertEqual([x for _, x in t.manual_evidence()], lines[4:])
+        t.meta["verify"] = {"ui": ["hrforte-web-app"], "no_tests": ["hrforte-web-app:unit-tests"],
+                            "sensitive": ["hrforte-web-app/src/auth/x.ts"]}
+        self.assertEqual(len(t.evidence_problems()), 1)  # web-app UI ok, but its sensitive change has no evidence
+
+    def test_review_rounds_and_finding_ids_are_never_reused(self):
+        self.reviewed("CU-43", "M", ["codex", "agy"])
+        t = hq.Task("CU-43")
+        t.meta["review"]["round"] = 2
+        t.save()
+        hq.write(t.path("findings.json"), json.dumps({"findings": [
+            {"id": "R2-1", "severity": "WARNING", "status": "open", "repo": "hr-leave-module", "file": "src/a.ts",
+             "line": 1, "title": "old one", "round": 2, "reporters": ["codex"]}]}))
+        self.assertEqual(run("update", "-t", "CU-43", "--lane", "L")[0], 0)
+        self.assertEqual(run("debate", "-t", "CU-43")[0], 0)
+        self.assertEqual(run("approve", "-t", "CU-43", "--gate", "plan", "--yes")[0], 0)
+        f = {"severity": "WARNING", "repo": "hr-leave-module", "file": "src/b.ts", "line": 9, "title": "new one"}
+        self.answers[("review-r3", "codex")] = review_answer("CHANGES_REQUESTED", [f])
+        self.answers[("review-r3", "agy")] = review_answer("APPROVED", [])
+        rc, out = run("review", "-t", "CU-43", "--author", "claude")
+        self.assertIn("Round 3", out)
+        ids = [x["id"] for x in hq.Task("CU-43").findings()]
+        self.assertEqual(sorted(ids), ["R2-1", "R3-1"])
+        self.assertEqual(run("triage", "-t", "CU-43", "--id", "R3-1", "--status", "fixed")[0], 0)
+        self.assertEqual({x["id"]: x["status"] for x in hq.Task("CU-43").findings()}, {"R2-1": "open", "R3-1": "fixed"})
+
+    def test_dry_run_review_keeps_the_real_review(self):
+        self.reviewed("CU-44", "M", ["codex", "agy"])
+        before = hq.Task("CU-44").meta["review"]
+        report = hq.read(hq.Task("CU-44").path("05-review.md"))
+        self.assertEqual(run("review", "-t", "CU-44", "--author", "claude", dry=True)[0], 0)
+        t = hq.Task("CU-44")
+        self.assertEqual(t.meta["review"], before)
+        self.assertEqual(hq.read(t.path("05-review.md")), report)
+
+    def test_a_later_round_raises_the_severity(self):
+        base = {"repo": "r", "file": "a.ts", "line": 3, "title": "OT rounding drops cents"}
+        for status, reopened in (("open", "open"), ("wontfix", "open"), ("fixed", "open")):
+            old = [dict(base, id="R1-1", severity="INFO", status=status, round=1, reporters=["agy"])]
+            m = council.merge_findings(old, [dict(base, severity="CRITICAL", reporters=["codex"])], 2)
+            self.assertEqual((m[0]["severity"], m[0]["status"]), ("CRITICAL", reopened), status)
+        old = [dict(base, id="R1-1", severity="CRITICAL", status="open", round=1, reporters=["agy"])]
+        self.assertEqual(council.merge_findings(old, [dict(base, severity="INFO", reporters=["c"])], 2)[0]["severity"],
+                         "CRITICAL")
+
+    def test_reviewers_see_the_latest_real_verify(self):
+        log = ("# 04\n\n### Verification run A (`council verify`) - FAILED\n|real|\n"
+               "\n### Verification run B (`council verify --dry-run`) - PASSED\n|dry|\n")
+        out = council.latest_impl_log(log)
+        self.assertIn("|real|", out)
+        self.assertNotIn("|dry|", out)
 
     def test_editing_the_brief_after_plan_approval_makes_it_stale(self):
         self.to_implemented("CU-24")

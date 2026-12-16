@@ -163,6 +163,9 @@ class GuardRules(unittest.TestCase):
         self.assertNotEqual(self.d("echo `id` && git commit -m fix"), "allow")
         self.assertIsNone(self.d("git log > ~/.zshrc && git commit -m fix"))
         self.assertIsNone(self.d("git commit -m fix > ~/.zshrc"))
+        self.assertIsNone(self.d("cd . > ~/.zshrc && git commit -m fix"))
+        self.assertNotEqual(self.d("cd $(echo .) && git commit -m fix"), "allow")
+        self.assertEqual(self.d("cd . && git commit -m fix"), "allow")
         self.assertEqual(self.d("git status 2>&1 && git commit -m fix 2>/dev/null"), "allow")
         self.assertEqual(self.d("git commit -m fix >/dev/null 2>&1 && echo done"), "allow")
 

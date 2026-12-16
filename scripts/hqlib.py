@@ -44,6 +44,10 @@ SECRET_ALLOW = {".env.example", ".env.sample", ".env.template"}
 EMPTY_FINGERPRINT = "empty"
 
 
+EVIDENCE_PLACEHOLDER = re.compile(r"(?i)\b(todo|tbd|pending|not (?:yet )?(?:tested|run|done|checked)|n/?a|later|"
+                                  r"fixme|xxx)\b|^[-?.\s]*$|\.\.\.")
+
+
 class TaskBusy(RuntimeError):
     """Another council command is changing this task right now, or changed it since we read it."""
 
@@ -437,6 +441,55 @@ class Task:
         self.meta["rev"] = self._rev
         write(self.meta_file, json.dumps(self.meta, indent=2, ensure_ascii=False) + "\n")
 
+    def plan_hash(self) -> str:
+        """What reviews and Gate #2 were given for: the brief + the plan."""
+        return sha256_text(read(self.path("00-brief.md")) + "\0" + read(self.path("03-plan.md")))
+
+    def manual_evidence(self) -> list[tuple[str, str]]:
+        """(label, line) of each valid line under "## Manual Evidence" of 04-impl-log.md:
+        `- <what> (<repo>): PASS | <how> | <result>`. Placeholders (TODO, pending, not tested, n/a, ...) in any
+        field, FAIL, a bare PASS or a missing field do not count."""
+        text = read(self.path("04-impl-log.md"))
+        body = "\n".join(m.group(1) for m in re.finditer(r"^## Manual Evidence[^\n]*\n(.*?)(?=^## |\Z)", text, re.S | re.M))
+        out = []
+        for line in body.splitlines():
+            line = line.strip()
+            if not line.startswith("-") or ":" not in line or "_(" in line:
+                continue
+            label, value = line[1:].split(":", 1)
+            fields = [x.strip() for x in value.split("|")]
+            if len(fields) < 3 or fields[0].upper() != "PASS":
+                continue
+            if any(len(x) < 2 or EVIDENCE_PLACEHOLDER.search(x) for x in fields[1:]):
+                continue
+            out.append((label.strip(), line))
+        return out
+
+    def evidence_problems(self) -> list[str]:
+        """What the last real verify says still needs proof (shared by `council` and gate_state, i.e. the guard).
+        Evidence names its repo in the label when the task has several repos."""
+        vf = self.meta.get("verify") or {}
+        if not vf or vf.get("simulated"):
+            return []
+        problems = []
+        if vf.get("no_checks"):
+            problems.append(f"no automated check ran for changed code in: {', '.join(vf['no_checks'])}")
+        ev = self.manual_evidence()
+
+        def has(repo: str, browser: bool) -> bool:
+            return any(("browser" in lb.lower()) == browser and (len(self.repos) == 1 or repo in lb) for lb, _ in ev)
+        untested = {n.split(":", 1)[0] for n in vf.get("no_tests", [])}
+        for repo in sorted(untested & {x.split("/", 1)[0] for x in vf.get("sensitive", [])}):
+            if not has(repo, False):
+                files = [x.split("/", 1)[1] for x in vf["sensitive"] if x.startswith(repo + "/")]
+                problems.append(f"{repo}: sensitive change ({', '.join(files[:3])}) but no test ran for it: add a "
+                                f"test, or record '- <what> ({repo}): PASS | <how> | <result>' under Manual Evidence")
+        for repo in vf.get("ui", []):
+            if not has(repo, True):
+                problems.append(f"{repo}: UI changed but no '- Browser QA ({repo}): PASS | <how> | <result>' "
+                                f"line under Manual Evidence")
+        return problems
+
     @contextlib.contextmanager
     def lock(self, command: str, stale_after_s: int = 4 * 3600):
         """One mutating council command per task at a time (macOS + Windows: an O_EXCL lock file)."""
@@ -573,6 +626,10 @@ class Task:
             # i.e. the same run, stays accepted).
             vf = self.meta.get("verify") or {}
             if vf and not vf.get("simulated") and not vf.get("ok") and vf.get("at") != g.get("verify_at"):
+                return "STALE"
+            if g.get("plan") and g["plan"] != self.plan_hash():  # brief/plan changed (even if Gate #1 re-approved)
+                return "STALE"
+            if set(self.evidence_problems()) - set(g.get("problems", [])):  # evidence missing now (not accepted)
                 return "STALE"
             accepted = set(g.get("accepted_criticals", []))
             if any(str(f.get("id")) not in accepted for f in self.open_criticals()):

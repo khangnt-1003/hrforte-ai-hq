@@ -51,8 +51,7 @@ LANE_RANK = {"S": 0, "M": 1, "H": 1, "L": 2}
 
 
 def plan_hash(t: hq.Task) -> str:
-    """What a review was made against: the brief + the plan. Editing either makes the review stale."""
-    return hq.sha256_text(hq.read(t.path("00-brief.md")) + "\0" + hq.read(t.path("03-plan.md")))
+    return t.plan_hash()
 
 
 def review_is_stale(t: hq.Task, rv: dict) -> bool:
@@ -530,10 +529,12 @@ def cmd_debate(a) -> None:
 def latest_impl_log(text: str) -> str:
     """04-impl-log.md without older verification runs (only the newest table is evidence)."""
     marker = "\n### Verification run "
-    if text.count(marker) <= 1:
+    if marker not in text:
         return text
     head, *runs = text.split(marker)
-    return head + marker + runs[-1] + f"\n\n({len(runs) - 1} older verification run(s) omitted)"
+    real = [r for r in runs if "--dry-run" not in r.split("\n", 1)[0]]
+    keep = real[-1] if real else runs[-1]
+    return head + marker + keep + f"\n\n({len(runs) - 1} other verification run(s) omitted: older or dry runs)"
 
 
 def previous_findings(t: hq.Task) -> str:
@@ -653,6 +654,14 @@ def merge_findings(existing: list[dict], new: list[dict], round_no: int,
         if old is not None:
             old["reporters"] = sorted(set(old.get("reporters", [])) | set(f["reporters"]))
             old["last_round"] = round_no
+            was = old.get("severity") if old.get("severity") in SEVERITIES else "INFO"
+            if SEVERITIES.index(f["severity"]) < SEVERITIES.index(was):  # keep the highest severity seen
+                old["severity"] = f["severity"]
+                note = f"severity raised {was} -> {f['severity']} in round {round_no}"
+                if old.get("status") in ("false_positive", "wontfix"):  # the earlier decision was about less
+                    note += f"; was triaged {old['status']} at {was}, reopened for a new decision"
+                    old["status"] = "open"
+                old["note"] = (old.get("note", "") + " | " + note).strip(" |")
             if old.get("status") == "fixed":
                 old.update({"status": "open", "round": round_no, "code": (code or {}).get(str(f.get("repo")), ""),
                             "note": (old.get("note", "") + f" | re-reported in round {round_no}: fix not effective").strip(" |")})
@@ -669,11 +678,20 @@ def merge_findings(existing: list[dict], new: list[dict], round_no: int,
     return existing + this_round
 
 
+def next_review_round(t: hq.Task) -> int:
+    """Round numbers (and so finding ids R<n>-<k>) are never reused, even after a superseded review."""
+    used = [int((t.meta.get(k) or {}).get("round", 0) or 0) for k in ("review", "review_superseded")]
+    used += [int(f.get(k) or 0) for f in t.findings() for k in ("round", "last_round") if str(f.get(k) or 0).isdigit()]
+    used += [int(d.name.split("-")[1]) for d in t.path("review").glob("round-*") if d.name.split("-")[1].isdigit()]
+    return max(used + [0]) + 1
+
+
 def cmd_review(a) -> None:
     t = need_task(a.task_id)
     lane = LANES[t.meta["lane"]]
-    round_no = int(t.meta.get("review", {}).get("round", 0)) + 1
-    rdir = t.path(f"review/round-{round_no}")
+    keep_real = DRY_RUN and bool(t.meta.get("review")) and not t.meta["review"].get("simulated")
+    round_no = next_review_round(t)
+    rdir = t.path(f"review/dry-run-{hq.stamp()}" if keep_real else f"review/round-{round_no}")
     patches: dict[str, tuple[Path, str]] = {}
     fingerprints: dict[str, str] = {}
     for repo in t.repos:
@@ -731,6 +749,12 @@ def cmd_review(a) -> None:
                 new.append(f)
     for r in errors:
         verdicts[r] = "FAILED"
+    if keep_real:  # a dry run never replaces a real review (meta, findings, 05-review.md stay as they are)
+        hq.write(rdir / "report.md", "DRY RUN (not evidence)\n\n" + "\n\n".join(f"## {r}\n{x}" for r, x in results.items()))
+        t.log("review", round=None, simulated=True)
+        t.save()
+        print(f"Dry run: the last real review is kept as the evidence ({rdir / 'report.md'}).")
+        return
     merged = merge_findings(store_findings, new, round_no, fingerprints)
     hq.write(t.path("findings.json"), json.dumps({"findings": merged}, indent=2, ensure_ascii=False) + "\n")
 
@@ -1169,26 +1193,6 @@ def confirm(prompt: str, yes: bool) -> str:
 NO_TESTS_RAN = re.compile(r"No tests found|No test is available|(?<![\d.,])\b0 tests? (?:ran|passed)\b|Total tests: 0\b")
 
 
-def manual_evidence(t: hq.Task) -> dict[str, list[str]]:
-    """Filled lines of 04-impl-log.md "## Manual Evidence" (template placeholders do not count)."""
-    text = hq.read(t.path("04-impl-log.md"))
-    m = re.search(r"^## Manual Evidence[^\n]*\n(.*?)(?=^## |\Z)", text, re.S | re.M)
-    lines = [x.strip() for x in (m.group(1).splitlines() if m else []) if x.strip().startswith("-")]
-    # "- Browser QA: PASS | /attendance | Employee | normal, empty, error | console 0 errors". TODO, pending,
-    # FAIL, "not tested" or a bare PASS do not count.
-    filled = [x for x in lines if "_(" not in x and EVIDENCE_PASS.match(x.split(":", 1)[-1].strip())]
-    return {"browser": [x for x in filled if "browser" in x.split(":", 1)[0].lower()],
-            "other": [x for x in filled if "browser" not in x.split(":", 1)[0].lower()]}
-
-
-EVIDENCE_PASS = re.compile(r"(?i)pass\b\W*(?=.*\w.{8,})")
-
-
-def evidence_for(lines: list[str], repo: str, t: hq.Task) -> bool:
-    """Evidence must name its repo when the task has several (evidence for one repo never covers another)."""
-    return bool(lines) if len(t.repos) == 1 else any(repo in x for x in lines)
-
-
 def release_problems(t: hq.Task, current: dict[str, str]) -> list[str]:
     """Everything that should stop Gate #2. Empty list = ready. The ONLY readiness evaluator:
     `council next`, `council status` and `council approve` all use it."""
@@ -1227,19 +1231,7 @@ def release_problems(t: hq.Task, current: dict[str, str]) -> list[str]:
                           if str(x.get("status", "")).lower() == "missing"})
         if missing:
             problems.append(f"acceptance criteria reported as not done: {', '.join(missing)}")
-    if vf and not vf.get("simulated"):
-        evidence = manual_evidence(t)
-        if vf.get("no_checks"):
-            problems.append(f"no automated check ran for changed code in: {', '.join(vf['no_checks'])}")
-        untested = {n.split(":", 1)[0] for n in vf.get("no_tests", [])}
-        for repo in sorted(untested & {x.split("/", 1)[0] for x in vf.get("sensitive", [])}):
-            if not evidence_for(evidence["other"], repo, t):
-                files = [x.split("/", 1)[1] for x in vf["sensitive"] if x.startswith(repo + "/")]
-                problems.append(f"{repo}: sensitive change ({', '.join(files[:3])}) but no test ran for it: add a "
-                                f"test, or record '- <what>: PASS | <how> | <result>' under Manual Evidence")
-        for repo in vf.get("ui", []):
-            if not evidence_for(evidence["browser"], repo, t):
-                problems.append(f"{repo}: UI changed but no '- Browser QA: PASS | ...' line under Manual Evidence")
+    problems += t.evidence_problems()  # shared with gate_state("release"), i.e. with the guard
     crit = t.open_criticals()
     if crit:
         problems.append(f"{len(crit)} open CRITICAL finding(s): {', '.join(str(f.get('id')) for f in crit)}")
@@ -1291,6 +1283,7 @@ def cmd_approve(a) -> None:
         gates["release"] = {"at": hq.now(), "files": {"05-review.md": hq.sha256_file(t.path("05-review.md"))},
                             "code": current, "accepted_risk": a.accept_risk or "", "problems": problems,
                             "lane": t.meta.get("lane"), "verify_at": (t.meta.get("verify") or {}).get("at"),
+                            "plan": t.plan_hash(),
                             "accepted_criticals": [str(f.get("id")) for f in t.open_criticals()] if a.accept_risk else [],
                             "via": via}
     t.log("approve", gate=a.gate, via=via)

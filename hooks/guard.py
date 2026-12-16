@@ -671,12 +671,14 @@ def decide_line(command: str, cwd: Path, c: dict, branches: dict, depth: int = 0
     unknown = False
     seg_cwd = cwd
     for seg in split_segments(command):
+        if not quiet_redirects(seg):  # checked before any special case (cd included)
+            unknown = True
         if seg and seg[0] == "cd":
             target = seg[1] if len(seg) > 1 else "~"
             seg_cwd = (seg_cwd / os.path.expanduser(target)).resolve()
             continue
         r = check_segment(seg, seg_cwd, c, branches, depth)
-        if (r is None and not benign(seg, seg_cwd)) or (r and r[0] == "allow" and not quiet_redirects(seg)):
+        if r is None and not benign(seg, seg_cwd):
             unknown = True
         if r and (best is None or RANK[r[0]] > RANK[best[0]]):
             best = r

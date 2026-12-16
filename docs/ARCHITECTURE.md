@@ -42,9 +42,16 @@ dẫn tới Gate #2 khi gate sẽ từ chối. Gate #2 bị chặn khi:
   FAIL / "not tested" không được tính;
 - UI web-app đổi mà chưa có dòng `- Browser QA: PASS | ...`.
 
-Gate #1 khoá cả `03-plan.md` lẫn `00-brief.md`: sửa brief sau khi duyệt thì plan thành STALE. Gate #2 thành STALE
-khi một lần verify thật **sau** khi duyệt bị fail, dù code không đổi; guard sẽ không cho ship. Verify `--dry-run`
-không bao giờ thay thế kết quả verify thật. Mỗi lệnh ghi lên một
+Gate #1 khoá cả `03-plan.md` lẫn `00-brief.md`: sửa brief sau khi duyệt thì plan thành STALE. Gate #2 (cũng là
+thứ guard kiểm tra trước khi ship) thành STALE khi:
+- brief hoặc plan khác bản lúc duyệt, kể cả khi Gate #1 đã được duyệt lại;
+- một lần verify thật **sau** khi duyệt bị fail, dù code không đổi;
+- evidence bắt buộc nay bị thiếu (`Task.evidence_problems`, cùng hàm mà `council next` dùng), trừ rủi ro anh đã
+  chấp nhận lúc duyệt.
+
+Verify / review `--dry-run` không bao giờ thay thế kết quả thật, và reviewer luôn được xem lần verify thật gần nhất.
+Số vòng review (và ID finding `R<n>-<k>`) không bao giờ bị dùng lại. Một finding được vòng sau báo nặng hơn sẽ lấy
+severity cao nhất; nếu trước đó đã triage wontfix/false_positive thì được mở lại để quyết định lại. Mỗi lệnh ghi lên một
 task giữ file `tasks/<ID>/.lock`. `meta.json` có số `rev`, nên hai lệnh chạy cùng lúc không thể âm thầm ghi đè lên
 nhau.
 
