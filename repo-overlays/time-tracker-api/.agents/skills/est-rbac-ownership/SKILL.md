@@ -1,6 +1,6 @@
 ---
 name: est-rbac-ownership
-description: Authorization, ownership-checker, role-permission, individual-permission, API key validation, and Redis rate throttling rules for time-tracker-api.
+description: Authorization, ownership-checker, role/individual permissions, API-key tiers and Redis throttling rules in time-tracker-api. Use when adding or changing an endpoint, guard, permission, ownership check or API key flow.
 metadata:
   source: project
 ---

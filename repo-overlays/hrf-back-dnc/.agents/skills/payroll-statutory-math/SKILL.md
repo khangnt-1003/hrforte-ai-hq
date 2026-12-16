@@ -1,13 +1,13 @@
 ---
 name: payroll-statutory-math
-description: Strict precision, rounding, tax bracket, feature flag, and xUnit characterization testing rules for HRForte country payroll runners (VN, PH, MY, SG, HK, TH, KH) and OctoPro in hrf-back-dnc.
+description: Precision, rounding, tax-bracket, feature-flag and characterization-test rules for the country payroll runners and statutory calculators in hrf-back-dnc (BR, KH, CR, EC, HK, ID, MY, PH, SG, TW, TH, VN, Generic) and OctoPro. Use when changing any payroll, tax, social insurance, OT pay or payslip amount logic.
 metadata:
   source: project
 ---
 
 # Country Payroll & Statutory Math Safety
 
-Payroll and tax calculation defects create immediate financial and legal incidents across 7 countries (`VN`, `PH`, `MY`, `SG`, `HK`, `TH`, `KH`).
+Payroll and tax defects create immediate financial and legal incidents in every country HRForte runs payroll for (12 countries + `Generic`).
 
 ## Non-Negotiable Calculation Rules
 1. **Exact Decimal Arithmetic:** Always use `decimal` (never `double` or `float`) for currency, rates, tax brackets, pro-rata ratios, and statutory contributions.
@@ -18,6 +18,8 @@ Payroll and tax calculation defects create immediate financial and legal inciden
    - Mid-month joiners / leavers (pro-rata), special runs, bonuses, and `NewYearEndTax` / `Overtime2` flags
    - Statutory ceiling/cap limits (e.g., social insurance caps, dependent deductions)
 4. **Mandatory xUnit Characterization Test First:**
-   - Reference existing in-memory stub test patterns in `HRForte.Service.Philippines.Tests` (`WhTaxService`) and `HRForte.Service.Thailand.Tests` (`THSpecialRunProjection`).
-   - Before editing ANY untested country runner (`VN`, `MY`, `SG`, `HK`, `KH`, `Generic`), write an xUnit test pinning current behavior + the bug reproduction case, then fix and prove both pass.
+   - Reuse the in-memory stub patterns of `HRForte.Service.Philippines.Tests` (`WhTaxService`), `HRForte.Service.Thailand.Tests` (`THSpecialRunProjection`) and `HRForte.Service.Taiwan.Tests` (`TWInsuranceService` golden scenarios).
+   - Test projects exist for BR, CR, EC, HK, ID, MY, PH, TW, TH (+ `HRForte.Service2.Tests`, `HRForte.Tests`), but coverage inside them is partial: check that the code you touch is really exercised.
+   - **No test project** for VN, SG, KH and Generic: pin current behaviour + the bug case before editing; adding a new test project changes the solution, so ask the user first.
+   - Edit the active runner (`PayrollRunner{CC}2.cs` where it exists), never the legacy copy under `_Excluded/`.
 5. **Status Lock Guard:** Respect `Constants.cs` lifecycle (`STATUS_DRAFT=0` through `STATUS_LOCK=9`) — never mutate locked payroll records.

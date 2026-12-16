@@ -1,6 +1,6 @@
 ---
 name: dual-storage-pg-mongo
-description: Rules for working safely across PostgreSQL (TypeORM) and MongoDB (Mongoose) in time-tracker-api, preventing cross-store inconsistency, N+1 queries, and schema drift.
+description: Rules for writing across PostgreSQL (TypeORM) and MongoDB (Mongoose) in time-tracker-api without cross-store inconsistency, N+1 queries or schema drift. Use when changing entities, schemas, repositories, migrations or any flow that writes to both stores.
 metadata:
   source: project
 ---

@@ -1,28 +1,30 @@
 ---
 name: blast-radius
-description: Pre-change impact analysis before modifying shared services, entities, DTOs, constants, migrations, or large files (>500 lines like time-entry.service.ts or PayrollRunners). Inspired by Lauren Tan's pstack. Use before editing core or shared code.
+description: Map what can break outside the diff before changing shared HRForte code: entities, DB columns, DTOs, enums, constants (Constants.cs), base classes (BaseController), queue/webhook payloads, API endpoints, or files over 500 lines (time-entry.service.ts, PayrollRunner*.cs). Use before editing any of these, and during council research.
 metadata:
-  source: hrforte-core
+  source: ai-hq
 ---
 
-# Blast Radius Analysis
+# Blast radius analysis
 
-Never edit shared, foundational, or high-complexity code blindly. Map what can break OUTSIDE your immediate diff before writing a patch.
+## 1. Find every reference, across all repos (evidence, not memory)
+```bash
+../_ai-hq/scripts/council.sh blast <SymbolOrEndpointOrColumn> [--task-id <ID>]
+```
+It runs `git grep` over every managed repo and groups hits by kind (contract, async, entrypoint, migration, test).
+Repeat for each renamed field, enum value, route, queue/job name and DB column.
 
-## When Mandatory
-- Editing any file > 500 lines (e.g., `time-entry.service.ts`, `dynamic-import-transaction.service.ts`, `PayrollRunner*.cs`).
-- Changing an entity, DB schema/column default, shared util, DTO, enum, constant (`Constants.cs`), or base class (`BaseController`).
-- Changing API endpoints, RabbitMQ/BullMQ payloads, or webhook schemas consumed by another HRForte repo.
+## 2. Trace indirect effects
+- Redis cache keys and cached shapes; BullMQ/RabbitMQ jobs already queued with the old payload shape.
+- Cron jobs, reports, exports, dynamic-import adapters, audit logs, webhooks.
+- PostgreSQL vs MSSQL behaviour; `companyId`/`CompanyID` filtering assumptions.
 
-## Procedure
-1. **Enumerate Direct Callers:** Search the entire repo (and sibling HRForte repos if public/shared) for every reference to the symbol, endpoint, event name, or DB column being modified.
-2. **Trace Indirect Side Effects:** Check:
-   - Redis caches (stale key/shape mismatch?)
-   - BullMQ / RabbitMQ queues & consumers (in-flight jobs with old payload shape?)
-   - Cron jobs, reports, exports, dynamic-import adapters, and audit logs
-   - Dual-DB queries (PostgreSQL AND MSSQL behavior differences)
-   - Multi-tenant `CompanyID` / `companyId` filtering assumptions
-3. **Check Rolling-Deploy Safety:** If a column is renamed/dropped or a payload field changes, will old code running during deployment crash? If yes, split into expand-and-contract steps.
-4. **Produce Blast-Radius Table** (concise, max 10 rows):
-   - `Target` | `Callers / Consumers` | `Failure Mode if Broken` | `Verification Proof`
-5. **Prove Safety:** State which existing or new test/check will prove zero regression for each high-risk caller.
+## 3. Rolling-deploy safety
+Old and new code run side by side during deploy. Renaming/removing a column or payload field, or narrowing an enum,
+needs expand -> migrate -> contract in separate releases.
+
+## 4. Table (max 15 rows) in `01-research.md`
+| Target | Callers / consumers (`file:line`) | Failure mode if broken | Proof (test or command) |
+
+## 5. Prove it
+For every high-risk row, name the existing or new test that will fail if that caller breaks.

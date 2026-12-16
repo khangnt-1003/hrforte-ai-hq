@@ -1,0 +1,464 @@
+#!/usr/bin/env python3
+"""Claude Code hooks that turn the _ai-hq safety rules into real checks.
+
+  guard.py pretooluse    (PreToolUse, matcher "Bash")  -> allow / ask / deny a shell command
+  guard.py sessionstart  (SessionStart)                -> warn about risky repo state at session start
+
+Rules (most severe wins when a command line has several parts):
+  DENY  merging/pulling/rebasing a deployment/* branch INTO another branch (one-way deploy)
+  DENY  pushing to develop/main/master/production directly
+  DENY  push, or start of a deploy, of a branch tracked by a council task whose release gate is not APPROVED for
+        the exact commit being pushed (its fingerprint must match the approved code)
+  DENY  printing .env / .env.* / *.pem / key files through the shell
+  ASK   git commit, git push, merges on a deployment branch (= deploy), gh pr create/merge,
+        council approve / confirm-brief, destructive git (reset --hard, clean -f, branch -D, push --delete),
+        DB migrations / seeds / HRForte.DbTool
+  ASK   anything that mentions those operations but cannot be parsed with certainty
+        (bash -c, eval, $(...), backticks, git aliases that run shell, broken quoting)
+  (no output) anything else -> normal Claude Code permission flow
+
+The user asked: "commit, push and deploy must always be confirmed by me". ASK does exactly that.
+If the guard itself fails while judging a protected operation it ASKS; it never silently allows.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+import hqlib as hq  # noqa: E402
+
+RANK = {"allow": 0, "ask": 1, "deny": 2}
+# Commands that would print a file's content into the model's context.
+READERS = {"cat", "less", "more", "head", "tail", "bat", "grep", "rg", "sed", "awk", "strings",
+           "xxd", "hexdump", "base64", "nl", "sort", "uniq", "diff", "jq", "yq", "type", "Get-Content", "od"}
+WRAPPERS = {"sudo", "time", "command", "exec", "nohup", "nice", "env", "xargs", "caffeinate", "timeout"}
+SHELLS = {"bash", "sh", "zsh", "dash", "ksh", "fish", "pwsh", "powershell", "cmd"}
+MIGRATION = re.compile(r"(migration:run|migration:revert|schema:sync|schema:drop|db:seed|seed:run|"
+                       r"HRForte\.DbTool|dotnet\s+ef\s+database\s+update|typeorm\s+migration:run)")
+# Fail-safe: if a line mentions one of these and the parser reached no decision, ask.
+SENSITIVE = re.compile(r"\bgit\b[^\n]*\b(commit|push|merge|pull|rebase|cherry-pick|reset|clean|branch|stash)(?![\w-])|"
+                       r"\bgh\s+pr\b|\bcouncil\b[^\n]*\b(approve|confirm-brief)\b|deployment/")
+# git options that take a separate value, per subcommand (so values are not mistaken for branches).
+VALUE_OPTS = {
+    "merge": {"-m", "-F", "-s", "-X", "--strategy", "--strategy-option", "--message", "--file", "--into-name", "-S", "--gpg-sign"},
+    "pull": {"-s", "-X", "--strategy", "--strategy-option", "--depth", "--upload-pack", "-o", "--server-option"},
+    "rebase": {"-s", "-X", "--strategy", "--strategy-option", "--onto", "-x", "--exec"},
+    "cherry-pick": {"-m", "--mainline", "-s", "-X", "--strategy", "--strategy-option"},
+    "checkout": {"-b", "-B", "--orphan", "--conflict", "-t", "--track"},
+    "switch": {"-c", "-C", "--orphan", "--conflict", "-t", "--track"},
+    "push": {"-o", "--push-option", "--repo", "--receive-pack", "--exec"},
+    "commit": {"-m", "-F", "-C", "-c", "--message", "--file", "--author", "--date", "--fixup", "--squash"},
+}
+
+
+def cfg() -> dict:
+    try:
+        return hq.load_config()
+    except Exception:
+        return {"protected_branches": ["develop", "main", "master", "production"],
+                "deployment_branch_prefix": "deployment/"}
+
+
+class Unparseable(Exception):
+    pass
+
+
+class ShellAlias(Unparseable):
+    """A git alias starting with '!' runs arbitrary shell: always ask."""
+
+
+# --------------------------------------------------------------------------- command splitting
+
+def split_segments(command: str) -> list[list[str]]:
+    """Split a shell command into simple commands (on newlines, ; && || | & and parentheses).
+
+    Each line is lexed on its own and comments are kept, so `#` can never hide a command
+    (a git command inside a comment just makes the guard ask).
+    Raises Unparseable on broken quoting.
+    """
+    segs: list[list[str]] = []
+    for line in command.splitlines():
+        try:
+            lexer = shlex.shlex(line, posix=True, punctuation_chars=";&|()")
+            lexer.whitespace_split = True
+            lexer.commenters = ""  # comments are not stripped: a '#' trick must never hide a command
+            tokens = list(lexer)
+        except ValueError as e:
+            raise Unparseable(str(e))
+        cur: list[str] = []
+        for tok in tokens:
+            if tok and set(tok) <= set(";&|()"):
+                if cur:
+                    segs.append(cur)
+                cur = []
+            else:
+                cur.append(tok)
+        if cur:
+            segs.append(cur)
+    return segs
+
+
+def unwrap(tokens: list[str]) -> list[str]:
+    """Drop env assignments and wrappers (sudo, env, time, xargs, timeout 5, ...)."""
+    i = 0
+    while i < len(tokens):
+        t = tokens[i]
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t):
+            i += 1
+        elif os.path.basename(t) in WRAPPERS:
+            i += 1
+            while i < len(tokens) and (tokens[i].startswith("-") or re.match(r"^\d+[smh]?$", tokens[i])):
+                i += 1
+        else:
+            break
+    return tokens[i:]
+
+
+def parse_git(tokens: list[str], cwd: Path) -> tuple[str, list[str], Path]:
+    """git [-C dir] [-c k=v] [--no-pager] <sub> args -> (sub, args, effective cwd). Resolves aliases."""
+    i = 1
+    while i < len(tokens):
+        t = tokens[i]
+        if t == "-C" and i + 1 < len(tokens):
+            cwd = (cwd / os.path.expanduser(tokens[i + 1])).resolve()
+            i += 2
+        elif t in ("-c", "--git-dir", "--work-tree", "--namespace") and i + 1 < len(tokens):
+            i += 2
+        elif t.startswith("-"):
+            i += 1
+        else:
+            sub, args = t, tokens[i + 1:]
+            alias = hq.git(cwd, "config", "--get", f"alias.{sub}") if hq.is_git_repo(cwd) else ""
+            if alias:
+                if alias.startswith("!"):
+                    raise ShellAlias(f"git alias '{sub}' runs a shell command: {alias[1:]}")
+                expanded = shlex.split(alias)
+                sub, args = expanded[0], expanded[1:] + args
+            return sub, args, cwd
+    return "", [], cwd
+
+
+def split_args(sub: str, args: list[str]) -> tuple[list[str], list[str], list[str]]:
+    """(flags, positional, after_double_dash) with option values removed from positionals."""
+    takes_value = VALUE_OPTS.get(sub, set())
+    flags, pos, rest = [], [], []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            rest = args[i + 1:]
+            break
+        if a.startswith("-"):
+            flags.append(a)
+            if a in takes_value and i + 1 < len(args):
+                i += 1  # skip the option's value
+        else:
+            pos.append(a)
+        i += 1
+    return flags, pos, rest
+
+
+# --------------------------------------------------------------------------- rules
+
+def bare(name: str) -> str:
+    return re.sub(r"^\+?(refs/heads/|refs/remotes/)?(origin/)?", "", name)
+
+
+def is_deploy_branch(name: str, c: dict) -> bool:
+    return bare(name).startswith(c["deployment_branch_prefix"])
+
+
+def release_gate_block(cwd: Path, branch: str, rev: str) -> str | None:
+    """Reason to refuse push/deploy of `rev` if a council task tracks this branch and Gate #2 does not
+    cover exactly that commit. Raises on lookup failure (the caller then asks)."""
+    repo_name = hq.canonical_repo_name(cwd)
+    if not repo_name or not branch:
+        return None
+    for t in hq.tasks_tracking(repo_name, branch):
+        if t.corrupt:
+            raise RuntimeError(f"council task {t.id} has a corrupt meta.json")
+        fp = hq.code_fingerprint(cwd, t.base, rev=rev)
+        state = t.gate_state("release", code_override={repo_name: fp})
+        if state != "APPROVED":
+            return (f"Council task {t.id} tracks {repo_name}@{branch}; its release gate is {state} for the commit "
+                    f"being pushed ({rev}). Commit exactly the reviewed code, then `council next --task-id {t.id}`.")
+    return None
+
+
+def push_targets(cwd: Path, remote: str | None, refspecs: list[str], branch: str) -> list[tuple[str, str]]:
+    """[(source rev, destination branch)] a push would update."""
+    if refspecs:
+        out = []
+        for r in refspecs:
+            src, _, dst = r.lstrip("+").partition(":")
+            src = src or "HEAD"
+            src = branch if src == "HEAD" else src
+            out.append((src, bare(dst or src)))
+        return out
+    # No refspec: honour remote.<name>.push, else the branch's configured push destination.
+    rname = remote or hq.git(cwd, "config", "--get", f"branch.{branch}.pushRemote") or \
+        hq.git(cwd, "config", "--get", "remote.pushDefault") or hq.git(cwd, "config", "--get", f"branch.{branch}.remote") or "origin"
+    configured = hq.git(cwd, "config", "--get-all", f"remote.{rname}.push")
+    if configured:
+        return push_targets(cwd, rname, configured.splitlines(), branch)
+    dest = hq.git(cwd, "rev-parse", "--abbrev-ref", f"{branch}@{{push}}") if branch else ""
+    return [(branch or "HEAD", bare(dest.split("/", 1)[1] if "/" in dest else (dest or branch)))]
+
+
+def check_git(sub: str, args: list[str], cwd: Path, c: dict, branch: str) -> tuple[str, str] | None:
+    """`branch` is the branch the command will run on (tracks an earlier `git checkout` in the same line)."""
+    flags, pos, rest = split_args(sub, args)
+
+    if sub == "commit":
+        return "ask", f"git commit on '{branch or '?'}': the user confirms every commit."
+
+    if sub in ("merge", "pull", "rebase", "cherry-pick"):
+        sources = pos[1:] if sub == "pull" else pos
+        if any(is_deploy_branch(s, c) for s in sources) and not is_deploy_branch(branch, c):
+            return "deny", (f"Refused: {sub} from a deployment branch into '{branch}'. Deploy is one-way: "
+                            "release branch -> deployment/*. Bring updates from develop instead.")
+        if sub == "rebase" and is_deploy_branch(branch, c):
+            return "deny", "Refused: never rebase a deployment branch."
+        if is_deploy_branch(branch, c) and sub in ("merge", "pull", "cherry-pick"):
+            return "ask", f"DEPLOY: {sub} into {branch}. The user confirms every deploy step."
+        return None
+
+    if sub == "push":
+        remote = pos[0] if pos else None
+        if "--delete" in flags or "-d" in flags or any(r.startswith(":") for r in pos[1:]):
+            return "ask", "git push --delete: deleting a remote branch needs the user's confirmation."
+        if "--all" in flags or "--mirror" in flags:
+            return "ask", "git push --all/--mirror pushes many branches: the user confirms."
+        targets = push_targets(cwd, remote, pos[1:], branch)
+        protected = set(c["protected_branches"])
+        bad = [d for _, d in targets if d in protected]
+        if bad:
+            return "deny", f"Refused: direct push to {', '.join(bad)}. Open a PR instead."
+        for src, _dst in targets:
+            if not is_deploy_branch(src, c):
+                reason = release_gate_block(cwd, bare(src), src)
+                if reason:
+                    return "deny", reason
+        force = any(f in ("-f", "--force", "--force-with-lease", "--force-if-includes") for f in flags) or \
+            any(r.startswith("+") for r in pos[1:])
+        kind = "DEPLOY push" if any(is_deploy_branch(d, c) for _, d in targets) else "git push"
+        dests = ", ".join(d for _, d in targets)
+        return "ask", f"{kind} to {dests}{' (FORCE)' if force else ''}: the user confirms every push."
+
+    if sub in ("checkout", "switch"):
+        target = new_branch(sub, args)
+        if target and is_deploy_branch(target, c):
+            reason = release_gate_block(cwd, branch, "HEAD")
+            if reason:
+                return "deny", "Starting a deploy is blocked. " + reason
+        return None
+
+    if sub == "reset" and "--hard" in flags:
+        return "ask", "git reset --hard discards work: the user confirms."
+    if sub == "clean" and any(f.startswith("-") and "f" in f for f in flags):
+        return "ask", "git clean -f deletes untracked files: the user confirms."
+    if sub == "branch" and any(f in ("-D", "--delete", "-d") for f in flags):
+        return "ask", "Deleting a branch: the user confirms."
+    if sub == "stash" and pos[:1] in (["drop"], ["clear"]):
+        return "ask", "Dropping stashes: the user confirms."
+    if sub == "update-ref" or (sub == "symbolic-ref" and pos):
+        return "ask", f"git {sub} rewrites refs: the user confirms."
+    return None
+
+
+def new_branch(sub: str, args: list[str]) -> str | None:
+    """Branch a checkout/switch moves to, or None if it only restores files."""
+    creators = {"-b", "-B", "--orphan"} if sub == "checkout" else {"-c", "-C", "--orphan"}
+    for i, a in enumerate(args):
+        if a in creators and i + 1 < len(args):
+            return args[i + 1]
+    flags, pos, rest = split_args(sub, args)
+    if rest or "--" in args and not pos:
+        return None  # `git checkout -- file` restores files
+    if not pos:
+        return None
+    if sub == "checkout" and len(pos) > 1:
+        return None  # `git checkout <rev> <paths>`
+    return pos[0]
+
+
+def check_segment(tokens: list[str], cwd: Path, c: dict, branches: dict, depth: int) -> tuple[str, str] | None:
+    """`branches` maps a checkout dir -> the branch it is on at this point of the command line."""
+    tokens = unwrap(tokens)
+    if not tokens:
+        return None
+    prog = os.path.basename(tokens[0])
+
+    if prog in SHELLS or prog == "eval":
+        inner = None
+        if prog == "eval":
+            inner = " ".join(tokens[1:])
+        elif "-c" in tokens:
+            idx = tokens.index("-c")
+            inner = tokens[idx + 1] if idx + 1 < len(tokens) else ""
+        elif "-Command" in tokens or "/c" in tokens:
+            idx = tokens.index("-Command") if "-Command" in tokens else tokens.index("/c")
+            inner = " ".join(tokens[idx + 1:])
+        if inner is not None:
+            if depth > 3:
+                raise Unparseable("nested shells")
+            return decide_line(inner, cwd, c, branches, depth + 1)
+
+    if prog in READERS:
+        for arg in tokens[1:]:
+            if not arg.startswith("-") and hq.is_secret_path(arg.strip("'\"")):
+                return "deny", f"Refused: reading secret file '{arg}'. Ask the user for the specific value instead."
+
+    if prog == "git":
+        sub, args, gcwd = parse_git(tokens, cwd)
+        key = str(gcwd)
+        if key not in branches:
+            branches[key] = hq.current_branch(gcwd) if hq.is_git_repo(gcwd) else ""
+        result = check_git(sub, args, gcwd, c, branches[key])
+        if sub in ("checkout", "switch"):
+            target = new_branch(sub, args)
+            if target:
+                branches[key] = bare(target)
+        return result
+
+    if prog == "gh" and len(tokens) >= 3 and tokens[1] == "pr" and tokens[2] in ("create", "merge", "close", "ready"):
+        return "ask", f"gh pr {tokens[2]}: the user confirms PR actions."
+
+    joined = " ".join(tokens)
+    if re.search(r"council(\.py|\.sh|\.ps1)?\b", joined) and re.search(r"\b(approve|confirm-brief)\b", joined):
+        return "ask", "Gate approval / brief confirmation is the user's decision, not the agent's. The user must confirm."
+    if MIGRATION.search(joined):
+        return "ask", "DB migration/seed: never against shared/staging/prod DB. The user confirms the target DB."
+    return None
+
+
+def decide_line(command: str, cwd: Path, c: dict, branches: dict, depth: int = 0) -> tuple[str, str] | None:
+    best: tuple[str, str] | None = None
+    seg_cwd = cwd
+    for seg in split_segments(command):
+        if seg and seg[0] == "cd":
+            target = seg[1] if len(seg) > 1 else "~"
+            seg_cwd = (seg_cwd / os.path.expanduser(target)).resolve()
+            continue
+        r = check_segment(seg, seg_cwd, c, branches, depth)
+        if r and (best is None or RANK[r[0]] > RANK[best[0]]):
+            best = r
+    return best
+
+
+def decide(command: str, cwd: Path) -> tuple[str, str] | None:
+    c = cfg()
+    try:
+        best = decide_line(command, cwd, c, {})
+    except ShellAlias as e:
+        return "ask", f"{e}. The user confirms."
+    except Unparseable as e:
+        if SENSITIVE.search(command):
+            return "ask", f"Could not analyse this command safely ({e}); it touches git/PR/gates, so the user confirms."
+        return None
+    except Exception as e:  # the guard failed while judging: never silently allow a protected operation
+        if SENSITIVE.search(command):
+            return "ask", f"Guard error ({e}); the user confirms this git/PR/gate command."
+        return None
+    if best is None and (SENSITIVE.search(command) and re.search(r"\$\(|`|\beval\b|\bsource\b", command)):
+        return "ask", "Command substitution around a git/PR/gate command: the user confirms."
+    return best
+
+
+# --------------------------------------------------------------------------- hook entrypoints
+
+CATEGORIES = [  # (keyword in the reason, category) for the decision log: first match wins
+    ("one-way", "reverse-deploy"), ("direct push", "protected-push"), ("release gate", "release-gate"),
+    ("Starting a deploy", "release-gate"), ("secret", "secret-read"), ("DEPLOY", "deploy"),
+    ("push", "push"), ("commit", "commit"), ("gh pr", "pull-request"), ("approval", "gate-approval"),
+    ("migration", "migration"), ("analyse", "unparseable"), ("alias", "unparseable"), ("substitution", "unparseable"),
+    ("Guard error", "guard-error"), ("internal error", "guard-error"), ("reset --hard", "destructive"),
+    ("clean -f", "destructive"), ("Deleting", "destructive"), ("stash", "destructive"), ("rewrites refs", "destructive"),
+    ("--all/--mirror", "push"),
+]
+
+
+def log_decision(decision: str, reason: str, cwd: Path) -> None:
+    """Append {time, decision, category, repo} to tasks/_metrics/guard.jsonl. Never the command (may hold secrets)."""
+    try:
+        cat = next((c for k, c in CATEGORIES if k in reason), "other")
+        line = json.dumps({"at": hq.now(), "decision": decision, "category": cat,
+                           "repo": hq.canonical_repo_name(cwd) or cwd.name})
+        f = hq.tasks_root() / "_metrics" / "guard.jsonl"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        with open(f, "a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+    except Exception:
+        pass  # metrics must never break the hook
+
+
+def pretooluse(payload: dict) -> dict | None:
+    if payload.get("tool_name") != "Bash":
+        return None
+    command = (payload.get("tool_input") or {}).get("command", "")
+    cwd = Path(payload.get("cwd") or os.getcwd())
+    r = decide(command, cwd)
+    if not r:
+        return None
+    decision, reason = r
+    if payload.get("_log", True):
+        log_decision(decision, reason, cwd)
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": decision,
+                                   "permissionDecisionReason": f"[_ai-hq guard] {reason}"}}
+
+
+def sessionstart(payload: dict) -> dict | None:
+    cwd = Path(payload.get("cwd") or os.getcwd())
+    if not hq.is_git_repo(cwd):
+        return None
+    c = cfg()
+    notes = []
+    branch = hq.current_branch(cwd)
+    if is_deploy_branch(branch, c):
+        notes.append(f"WARNING: this checkout is on '{branch}'. Do not code or commit here; check out the release "
+                     "branch first (deploy is one-way and must end back on the release branch).")
+    name = hq.canonical_repo_name(cwd)
+    for t in hq.all_tasks():
+        if t.corrupt:
+            notes.append(f"Council task {t.id} has a corrupt meta.json: push/deploy commands will ask.")
+            continue
+        if t.meta.get("closed") or name not in t.repos:
+            continue
+        try:
+            import council  # lazy: only when a task exists
+            stage, todo = council.next_step(t)
+        except Exception:
+            stage, todo = "?", f"council next --task-id {t.id}"
+        notes.append(f"Council task {t.id} ({t.meta.get('title', '')}) covers this repo: stage {stage}. Next: {todo}")
+    notes.append("House rule: every git commit, push, deploy merge and PR is confirmed by the user first.")
+    return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "\n".join(notes)}}
+
+
+def main() -> int:
+    mode = sys.argv[1] if len(sys.argv) > 1 else "pretooluse"
+    try:
+        payload = json.load(sys.stdin)
+    except Exception:
+        return 0
+    try:
+        out = pretooluse(payload) if mode == "pretooluse" else sessionstart(payload)
+    except Exception as e:  # last resort: never break the session; ask if it looked sensitive
+        command = str((payload.get("tool_input") or {}).get("command", ""))
+        if mode == "pretooluse" and SENSITIVE.search(command):
+            out = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask",
+                                          "permissionDecisionReason": f"[_ai-hq guard] internal error ({e}); please confirm."}}
+        else:
+            print(f"[_ai-hq guard] internal error ignored: {e}", file=sys.stderr)
+            return 0
+    if out:
+        print(json.dumps(out))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

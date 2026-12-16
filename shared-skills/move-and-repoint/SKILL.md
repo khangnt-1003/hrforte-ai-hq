@@ -1,27 +1,24 @@
 ---
 name: move-and-repoint
-description: Safely move, rename, or retire files, modules, endpoints, or documentation while updating all active code imports, config paths, and living docs/wiki without touching historical archives. Inspired by Marc Taccolini.
+description: Move, rename or retire files, modules, endpoints or docs and update every live reference (imports, barrels, path aliases, DI registration, scripts, CI, living docs) without rewriting history. Use when the user asks to move, rename, split or delete a file/module/endpoint/doc page.
 metadata:
-  source: hrforte-core
+  source: ai-hq
 ---
 
-# Move & Repoint Safely
+# Move and repoint safely
 
-Renaming or moving code/docs breaks silent references (barrel exports, path aliases, Swagger docs, LLM Wiki links, scripts, CI workflows, DI registrations).
+## 1. Inventory references first
+Run `council blast <old-path-or-symbol>` and also search for:
+- imports and barrel files (`index.ts`), path aliases (`tsconfig.json`, webpack resolver config, `.csproj` includes)
+- DI registration (`HRForte.Api2/DepInject.cs`, NestJS `@Module` providers/exports)
+- living docs (`AGENTS.md`, `CLAUDE.md`, `docs/`, skills), scripts and CI (`.github/workflows/`, `package.json`, `Dockerfile`)
 
-## Procedure
-1. **Inventory All References First:** Search across the repo (and sibling HRForte repos if public endpoint/contract) for:
-   - Code imports & barrel files (`index.ts`)
-   - Path aliases (`tsconfig.json`, `webpack.resolver.config.js`, `.csproj` includes/excludes)
-   - DI registrations (`DepInject.cs`, NestJS `@Module` providers/exports)
-   - Living docs (`AGENTS.md`, `CLAUDE.md`, `docs/modules/`, `docs/code-map/`, skills)
-   - Scripts & CI/CD (`.github/workflows/`, `package.json` scripts, `Dockerfile`)
-2. **Distinguish Active vs. Historical:**
-   - **Update:** All active code, configs, `AGENTS.md`, active `docs/modules/` & wiki pages.
-   - **Do NOT rewrite:** `CHANGELOG.md`, archived completed plans, or past migration files (unless explicitly instructed).
-3. **Execute Move & Repoint:** Use `git mv` where possible to preserve git history, then update all active references in one coherent changeset.
-4. **Verify Zero Broken Links/Imports:**
-   - NestJS: `yarn ts:check`, `yarn check:no-cycle`, `yarn lint` (and `yarn code-map` in `hr-leave-module`).
-   - .NET: `dotnet build HRF3.sln`.
-   - Web App: `npm run typecheck`, `npm run lint`.
-   - Re-grep for the old path/symbol to confirm zero stale active hits remain.
+## 2. Active vs historical
+Update active code, config and living docs. Do **not** rewrite `CHANGELOG.md`, archived plans or past migrations.
+
+## 3. Move
+Use `git mv` to keep history, then update every active reference in the same change.
+
+## 4. Prove zero broken references
+- `council verify --repos <repo>` (type check, lint, cycles, related tests).
+- Search again for the old path/symbol: zero active hits.

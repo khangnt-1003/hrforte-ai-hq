@@ -1,28 +1,26 @@
-# 06 - Release & PR Checklist
+# 06 - Release & PR Checklist ({{TASK_ID}})
 
-- **Human Gate #2 Status:** `PENDING_APPROVAL` _(change to `APPROVED` before push/deploy/PR)_
-- **Release Branch:** `<RELEASE_BRANCH>`
-- **Base Branch:** `develop`
+- **Release Branch:** `{{BRANCH}}`  |  **Base:** `{{BASE}}`
+- **Human Gate #2:** tracked in `meta.json` (review sha + code fingerprint per repo). The user approves with
+  `council approve --task-id {{TASK_ID}} --gate release`. Any code change afterwards makes it STALE and the guard
+  hook refuses push/deploy.
+- **Every step below is confirmed by the user before it runs** (house rule, enforced by the guard hook in Claude Code).
 
-## Pre-Release Safety Checks
-- [ ] `05-review.md` verdict is `APPROVED` with 0 unresolved `CRITICAL` findings
-- [ ] All repos are on `<RELEASE_BRANCH>` with clean `git status`
-- [ ] Conventional commit messages verified (`feat:`, `fix:`, `refactor:`, etc.)
+## Before Gate #2
+- [ ] `council next` says `6-release-gate` (verify passed on the current code, review is current, 0 open CRITICAL)
+- [ ] Browser QA / migration evidence recorded in `04-impl-log.md` where relevant
+- [ ] All repos on `{{BRANCH}}`; `git status` shows only the intended changes
 
-## Deployment Pipeline (Strict One-Way Flow)
-> NEVER merge `deployment/*` back into `<RELEASE_BRANCH>`. Always checkout back to `<RELEASE_BRANCH>` at the end!
+## Release (one confirmation per step)
+- [ ] Commit (conventional message: `feat:` / `fix:` / `refactor:` ... + ClickUp ID) in each repo
+- [ ] Sync `{{BRANCH}}` with latest `origin/{{BASE}}`, re-run `council verify` if anything merged
+- [ ] Push `{{BRANCH}}`
+- [ ] Deploy with the repo's `deploy` skill: `deployment/dev` -> `deployment/mia` -> `deployment/map-stag`
+      (only the envs the user names), verify CI/CD after each
+- [ ] Every touched repo checked out back on `{{BRANCH}}` (`git branch --show-current`)
+- [ ] PR to `{{BASE}}` (`gh pr create --base {{BASE}}`) with ClickUp link + verification summary
 
-- [ ] Sync `<RELEASE_BRANCH>` with latest `origin/develop`
-- [ ] Push `<RELEASE_BRANCH>`
-- [ ] Deploy to `deployment/dev` & verify CI/CD
-- [ ] Deploy to `deployment/mia` & verify CI/CD
-- [ ] Deploy to `deployment/map-stag` & verify CI/CD
-- [ ] Verified every touched repo is checked back out on `<RELEASE_BRANCH>`
-
-## GitHub Pull Requests -> `develop`
-| Repo | PR URL | ClickUp Updated | Wiki `/docs` Updated |
-|---|---|---|---|
-| `hr-leave-module` | | [ ] | [ ] |
-| `hrf-back-dnc` | | [ ] | [ ] |
-| `time-tracker-api` | | [ ] | [ ] |
-| `hrforte-web-app` | | [ ] | [ ] |
+## Pull Requests
+| Repo | PR URL | CI green | ClickUp updated | Docs updated |
+|---|---|---|---|---|
+| | | [ ] | [ ] | [ ] |

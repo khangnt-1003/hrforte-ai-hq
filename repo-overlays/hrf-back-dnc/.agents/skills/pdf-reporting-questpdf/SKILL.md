@@ -1,6 +1,6 @@
 ---
 name: pdf-reporting-questpdf
-description: Rules for generating payslips and statutory PDF reports in hrf-back-dnc using QuestPDF (active) vs iTextSharp (legacy), including multilingual fonts, Docker fc-cache, and MongoDB report storage.
+description: Rules for payslip and statutory PDF reports in hrf-back-dnc with QuestPDF (active) vs iTextSharp (legacy), multilingual fonts, Docker fc-cache and MongoDB report storage. Use when changing payslip layouts, PDF/Excel report generation, fonts or report storage.
 metadata:
   source: project
 ---
@@ -9,7 +9,7 @@ metadata:
 
 ## 1. Renderer Policy
 - **QuestPDF (Active Path):** Use QuestPDF for ALL new payslip layouts and report enhancements, gated by `AppConfiguration:QuestPdfPayslip`.
-- **iTextSharp (Legacy — Phasing Out):** Only apply critical bugfixes to existing iTextSharp templates (`wwwroot/fonts/`). Do NOT build new features on iTextSharp.
+- **iTextSharp (Legacy — Phasing Out):** Only apply critical bugfixes to existing iTextSharp templates (`HRForte.Api2/wwwroot/fonts/`). Do NOT build new features on iTextSharp.
 
 ## 2. Multilingual Fonts & Docker Safety
 - HRForte renders payslips in Vietnamese, Thai, Khmer, Chinese, and Latin scripts.

@@ -1,0 +1,206 @@
+{
+  "$comment": "Single source of truth for which repos _ai-hq manages and how each one is verified. Paths are relative to the workspace (the folder that contains _ai-hq). Commands must NEVER modify files: no --write / --fix. A check with baseline=true runs on the whole repo but only FAILS if an error is in a changed file (old errors are reported as PRE-EXISTING).",
+  "workspace": "..",
+  "protected_branches": [
+    "develop",
+    "main",
+    "master",
+    "production"
+  ],
+  "deployment_branch_prefix": "deployment/",
+  "deployment_envs": [
+    "dev",
+    "mia",
+    "map-stag"
+  ],
+  "model_timeout_sec": 1800,
+  "models": {
+    "$comment": "profile = CLI + args (+ model family). role = ordered fallback chain: the first ready profile wins; a quota/rate-limit error cools that profile down for cooldown_minutes (shared by all tasks) and the next one takes over. Critic and reviewers never reuse the architect's / author's profile and prefer another family. agy-claude runs Claude through Antigravity's own quota. Check: `council models`, `council doctor --live`.",
+    "profiles": {
+      "claude": {
+        "cli": "claude",
+        "family": "anthropic",
+        "args": []
+      },
+      "codex": {
+        "cli": "codex",
+        "family": "openai",
+        "args": []
+      },
+      "agy": {
+        "cli": "agy",
+        "family": "google",
+        "args": []
+      },
+      "agy-claude": {
+        "cli": "agy",
+        "family": "anthropic",
+        "args": [
+          "--model",
+          "claude-opus-5-5-high"
+        ]
+      }
+    },
+    "roles": {
+      "architect": [
+        "claude",
+        "agy-claude",
+        "codex",
+        "agy"
+      ],
+      "critic": [
+        "codex",
+        "agy",
+        "claude",
+        "agy-claude"
+      ],
+      "lead": [
+        "agy",
+        "claude",
+        "codex",
+        "agy-claude"
+      ]
+    },
+    "reviewers": [
+      "codex",
+      "agy",
+      "claude",
+      "agy-claude"
+    ],
+    "cooldown_minutes": 60
+  },
+  "repos": {
+    "hr-leave-module": {
+      "enabled": true,
+      "description": "HRForte Services API (NestJS 11, TypeORM PG/MSSQL, BullMQ, Stripe/Airwallex)",
+      "stack": "node",
+      "checks": [
+        {
+          "id": "typecheck",
+          "cmd": "yarn ts:check",
+          "baseline": true
+        },
+        {
+          "id": "lint",
+          "cmd": "yarn biome lint {files}",
+          "files": "\\.(ts|js)$",
+          "full_cmd": "yarn biome lint src test"
+        },
+        {
+          "id": "no-cycle",
+          "cmd": "yarn check:no-cycle",
+          "when": "\\.ts$"
+        },
+        {
+          "id": "unit-tests",
+          "cmd": "yarn jest --runInBand --findRelatedTests {files}",
+          "files": "^src/.*\\.ts$",
+          "full_cmd": "yarn test"
+        }
+      ]
+    },
+    "hrf-back-dnc": {
+      "enabled": true,
+      "description": "HRForte Core API (.NET 6, EF Core PG/MSSQL, multi-country payroll, MongoDB, Redis)",
+      "stack": "dotnet",
+      "checks": [
+        {
+          "id": "build",
+          "cmd": "dotnet build HRF3.sln",
+          "baseline": true
+        },
+        {
+          "id": "unit-tests",
+          "dotnet_tests": true,
+          "full_cmd": "dotnet test HRF3.sln"
+        }
+      ],
+      "dotnet_shared_projects": [
+        "HRForte.Api2",
+        "HRForte.Model2",
+        "HRForte.Infra2",
+        "HRForte.Service2",
+        "HRForte.Service.Generic"
+      ],
+      "dotnet_shared_tests": [
+        "HRForte.Service2.Tests",
+        "HRForte.Tests"
+      ]
+    },
+    "time-tracker-api": {
+      "enabled": true,
+      "description": "HRForte E-Smart Time API (NestJS 10, TypeORM PG + Mongoose MongoDB, RabbitMQ, BullMQ)",
+      "stack": "node",
+      "checks": [
+        {
+          "id": "typecheck",
+          "cmd": "yarn tsc --noEmit --incremental false -p tsconfig.json",
+          "baseline": true
+        },
+        {
+          "id": "lint",
+          "cmd": "yarn eslint {files}",
+          "files": "\\.ts$",
+          "full_cmd": "yarn eslint \"{src,apps,libs,test}/**/*.ts\""
+        },
+        {
+          "id": "no-cycle",
+          "cmd": "yarn check:no-cycle",
+          "when": "\\.ts$"
+        },
+        {
+          "id": "unit-tests",
+          "cmd": "yarn jest --findRelatedTests {files}",
+          "files": "^src/.*\\.ts$",
+          "full_cmd": "yarn test"
+        }
+      ]
+    },
+    "hrforte-web-app": {
+      "enabled": true,
+      "description": "HRForte Web App (React 16.14 + TS/JS + Webpack 5 + Ant Design v4; Jest + Playwright e2e)",
+      "stack": "node",
+      "checks": [
+        {
+          "id": "typecheck",
+          "cmd": "npm run typecheck",
+          "baseline": true
+        },
+        {
+          "id": "lint",
+          "cmd": "npx --no -- eslint {files}",
+          "files": "^src/.*\\.(js|jsx|ts|tsx)$",
+          "full_cmd": "npm run lint"
+        },
+        {
+          "id": "unit-tests",
+          "cmd": "npx --no -- jest --config jest.config.js --passWithNoTests --findRelatedTests {files}",
+          "files": "^src/.*\\.(js|jsx|ts|tsx)$"
+        },
+        {
+          "id": "e2e-typecheck",
+          "cmd": "npm run e2e:typecheck",
+          "when": "^e2e/"
+        },
+        {
+          "id": "build-dev",
+          "cmd": "npm run build:dev",
+          "slow": true
+        }
+      ],
+      "browser_qa": "Run the affected Playwright project (npm run e2e:<project>) or verify the screen live in a browser: happy path, empty/error state, zero console errors, correct API payloads."
+    },
+    "hr-frontend-app": {
+      "enabled": false,
+      "description": "Legacy HR frontend (not managed yet: set enabled=true to sync skills and include it in council)",
+      "stack": "node",
+      "checks": []
+    },
+    "hrforte-tools": {
+      "enabled": false,
+      "description": "HRForte internal tools (Next.js) (not managed yet: set enabled=true to include)",
+      "stack": "node",
+      "checks": []
+    }
+  }
+}

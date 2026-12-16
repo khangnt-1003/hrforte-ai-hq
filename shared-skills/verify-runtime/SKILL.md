@@ -1,52 +1,40 @@
 ---
 name: verify-runtime
-description: Evidence-based verification across all HRForte repos (hr-leave-module, hrf-back-dnc, time-tracker-api, hrforte-web-app). Enforces Lauren Tan's "Evidence Before Confidence" — real build, lint, tests, exit codes, and browser QA before declaring done.
+description: Prove a change works with real, non-mutating checks (type check, lint, cycles, related tests, browser QA) in every touched HRForte repo and record exact commands and exit codes. Use before saying a task is done, before review, and before asking for Gate #2. Complements the repo's own `verify` skill where it exists.
 metadata:
-  source: hrforte-core
+  source: ai-hq
 ---
 
-# Runtime & Evidence-Based Verification
+# Evidence-based verification
 
-Green build != working product. Never claim a task is done without running the real verification commands for every touched repo and inspecting full output + exit codes.
+A green build is not a working product. Never say "done", "should work" or "passes" without a run you can point to.
 
-## Per-Repo Verification Matrix
-
-### 1. `hr-leave-module` (NestJS 11)
-```powershell
-yarn ts:check
-yarn lint
-yarn check:no-cycle   # required whenever imports changed
-yarn test <affected-spec-paths>
+## 1. Run the checks
+```bash
+../_ai-hq/scripts/council.sh verify --task-id <ID>          # changed files only, all task repos
+../_ai-hq/scripts/council.sh verify --repos hrf-back-dnc     # no task needed
+../_ai-hq/scripts/council.sh verify --task-id <ID> --full    # whole-repo lint/tests (before release)
 ```
-- If migration added: verify PG + MSSQL compatibility and `down()` rollback.
+Commands come from `_ai-hq/config/repos.json` and **never modify files** (no `--write`/`--fix`):
 
-### 2. `hrf-back-dnc` (.NET 6)
-```powershell
-dotnet build HRF3.sln
-dotnet test HRForte.Service.Philippines.Tests/HRForte.Service.Philippines.Tests.csproj
-dotnet test HRForte.Service.Thailand.Tests/HRForte.Service.Thailand.Tests.csproj
-# Plus any other affected *.Tests project
-```
-- If new service added: verify registration in `HRForte.Api2/DepInject.cs`.
+| Repo | Checks |
+|---|---|
+| `hr-leave-module` | `yarn ts:check`, `yarn biome lint <files>`, `yarn check:no-cycle`, `yarn jest --findRelatedTests <files>` |
+| `hrf-back-dnc` | `dotnet build HRF3.sln`, `dotnet test` for the `*.Tests` projects matching changed projects (shared projects -> `HRForte.Service2.Tests`, `HRForte.Tests`) |
+| `time-tracker-api` | `yarn tsc --noEmit --incremental false -p tsconfig.json`, `yarn eslint <files>`, `yarn check:no-cycle`, `yarn jest --findRelatedTests <files>` |
+| `hrforte-web-app` | `npm run typecheck`, `npx --no eslint <files>`, Jest related tests, `npm run e2e:typecheck` if `e2e/` changed; `--slow` adds `npm run build:dev` |
 
-### 3. `time-tracker-api` (`e-smart-time-api`, NestJS 10)
-```powershell
-yarn build
-yarn lint
-yarn check:no-cycle
-yarn test <affected-spec-paths>
-```
+Results (command, exit code, log path) are appended to `04-impl-log.md`; the run's code fingerprint is stored so
+Gate #2 knows whether the code changed afterwards.
 
-### 4. `hrforte-web-app` (React 16 + Webpack 5)
-```powershell
-npm run typecheck
-npm run lint
-npm run build:dev
-```
-- **Mandatory Browser QA:** Because `hrforte-web-app` has no unit test framework, verify affected UI screens live in the browser (happy path, error/empty state, zero console errors, valid API payloads).
+## 2. Things the script cannot do
+- **Browser QA** for `hrforte-web-app` UI: run the matching Playwright project (`npm run e2e:<project>`) or check the
+  screen live: happy path, empty/error state, zero console errors, correct request payloads. Record what you saw.
+- **Migrations:** run `up` and `down` on a local PG **and** MSSQL database. Never on shared/staging/prod.
+- The repo's own `verify` checklist (hr-leave-module): re-read the plan and confirm every item is really implemented.
 
-## Red Flags (STOP if You Catch Yourself Doing Any of These)
-- Saying "should work", "probably passes", or "looks good" without executing verification.
-- Skipping exit code checks or truncating failure logs.
-- Testing only the happy path while skipping null/empty/cross-tenant/timezone edge cases.
-- Fixing lint/type errors by silencing rules (`@ts-ignore`, `eslint-disable`, `any`) without justification.
+## Red flags: stop and redo
+- "should work", "probably passes", "looks good" without a run.
+- Ignoring exit codes or cutting failure logs.
+- Only the happy path; no null/empty/cross-tenant/timezone case.
+- Silencing errors (`@ts-ignore`, `eslint-disable`, `any`, `biome-ignore`) without a written reason.

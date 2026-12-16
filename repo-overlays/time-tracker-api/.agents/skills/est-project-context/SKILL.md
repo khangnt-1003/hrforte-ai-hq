@@ -1,6 +1,6 @@
 ---
 name: est-project-context
-description: Architecture, coding conventions (from GUIDELINE.md and FOLDER_STRUCTURE.MD), module layout, and verification commands for time-tracker-api (HRForte E-Smart Time API, NestJS 10).
+description: Architecture, conventions (GUIDELINE.md, FOLDER_STRUCTURE.MD), module map and verification commands of time-tracker-api (HRForte E-Smart Time API, NestJS 10). Use before making any change in time-tracker-api or when looking for the module that owns a feature.
 metadata:
   source: project
 ---
@@ -24,4 +24,4 @@ NestJS 10 workforce & time-tracking API serving clock-in/out, approvals, project
 - Security & Infra: `auth`, `role`, `permission`, `role-permission`, `individual-permission`, `ownership-checker`, `api-key`, `company-api-key`, `user-api-key`, `throttler-module`, `webhook-setting`, `audit-log-queue`, `stream-file`, `image-upload`.
 
 ## Done Means
-`yarn build`, `yarn lint`, `yarn check:no-cycle`, and affected `yarn test` specs all pass with exit code 0.
+`council verify --repos time-tracker-api` passes (`yarn tsc --noEmit --incremental false -p tsconfig.json`, `yarn eslint <changed files>`, `yarn check:no-cycle`, related Jest specs), all with exit code 0. Do not use `yarn lint` as a check: it runs `eslint --fix` and rewrites files. `yarn build` is not a check either: it deletes and rebuilds `dist/`.

@@ -1,6 +1,6 @@
 ---
 name: efcore-cross-db-pg-mssql
-description: Rules for Entity Framework Core queries, migrations (HRForte.DbTool), and raw SQL in hrf-back-dnc that must work cleanly on both PostgreSQL and Microsoft SQL Server.
+description: Rules for EF Core LINQ, raw SQL and HRForte.DbTool migrations in hrf-back-dnc that must run on both PostgreSQL and SQL Server. Use when writing or changing queries, entities, DbContext mappings, migrations or SQL scripts in hrf-back-dnc.
 metadata:
   source: project
 ---

@@ -3,9 +3,11 @@
 - **Task ID:** `{{TASK_ID}}`
 - **Title:** `{{TITLE}}`
 - **Type:** `{{MODE}}` (`feature` | `bug` | `hotfix` | `refactor`)
+- **Lane:** `{{LANE}}` (`S` small | `M` default | `L` cross-repo/schema/payroll/money/auth | `H` hotfix)
 - **ClickUp URL:** _(paste link)_
 - **Affected Repos:** `{{REPOS}}`
-- **Release Branch:** _(same branch name across all affected repos)_
+- **Release Branch:** `{{BRANCH}}` _(same branch name across all affected repos)_
+- **Base Branch:** `{{BASE}}`
 - **Created:** `{{DATE}}`
 
 ## Problem Statement

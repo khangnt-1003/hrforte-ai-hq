@@ -1,48 +1,37 @@
 ---
 name: adversarial-review
-description: Independent cross-model code review and security audit (OWASP, multi-tenant CompanyID isolation, dual-DB PG/MSSQL safety, N+1, concurrency). Combines gstack CSO + Lauren Tan's interrogate. Use before committing, pushing, or opening a PR.
+description: Independent cross-model code review and security audit for HRForte changes (tenant isolation, RBAC/IDOR, PG + MSSQL, migrations, concurrency, UTC/payroll math, cross-repo contracts). Use before asking the user to approve a release, before commit/push/PR, or when asked to review a diff written by another model. If the repo ships `hrf-review`, use it for the per-repo pass and this skill for the cross-repo, cross-model part.
 metadata:
-  source: hrforte-core
+  source: ai-hq
 ---
 
-# Adversarial Code Review & Security Audit (CSO)
+# Adversarial code review
 
-Adopt a **skeptical Staff Engineer / Security Officer** mindset. Assume the diff contains hidden defects until proven otherwise by code inspection and runtime evidence.
+Assume the diff hides defects until code and runtime evidence prove otherwise. Never rubber-stamp code you wrote:
+run `council review --task-id <ID> --author <you>` so other models review it, in parallel, read-only.
 
-## Core Principle: Separation of Builder & Reviewer
-- Never rubber-stamp code you just authored. When running inside the HRForte AI Council, trigger an independent model (`codex` if authored by `claude`, `claude` if authored by `codex`).
+## Scope of the diff
+Fork point from `develop` -> working tree, **including uncommitted and untracked files** (that is what
+`council review` writes to `review/round-N/<repo>.patch`). Read every patch fully; then open the callers.
 
-## 6-Axis Mandatory Audit
+## Reuse the repo's own reviewer
+- `hr-leave-module`: `hrf-review` (run `node .agents/skills/hrf-review/scripts/detect.mjs` to pick the checklists).
+- Other repos: their `AGENTS.md` / overlay skills (`hrf-dotnet-auth-di`, `est-rbac-ownership`, ...).
 
-### 1. Multi-Tenant & Auth Security (CSO)
-- Every query/mutation scoped by `companyId` / `CompanyID` (no cross-tenant IDOR!).
-- Protected routes enforce IAM guards / `BaseController` (`GOLD`..`BRONZE` + `MOD_*`) / `ownership-checker`.
-- No hardcoded secrets, API keys, plaintext AES DB strings, or PII/tokens leaked in logs or error payloads.
-- Input validated at boundary (DTO validators, bounds checks, file upload validation).
+## Six axes
+1. **Tenant & auth:** every query/mutation scoped by `companyId`/`CompanyID`; guards/`BaseController` permissions;
+   self-service endpoints check ownership; no secrets/PII in logs or error payloads; input validated at the boundary.
+2. **Persistence:** PG **and** MSSQL (`columnType()`, `BaseTypeormMigration`, EF LINQ, boolean vs bit, case);
+   migration `down()` works on both; never edit a deployed migration; multi-write flows are transactional.
+3. **Domain edges:** payroll `decimal` + explicit rounding + bracket boundaries; `TZ=UTC`, cross-midnight, DST;
+   Excel serial dates and formula cells in dynamic import.
+4. **Reliability:** no N+1, bounded queries, indexes for new filters, idempotent queue/webhook consumers,
+   no swallowed errors, no `console.*`.
+5. **Contracts:** DTO/enum/event/webhook changes match every producer and consumer (`cross-repo-contract`).
+6. **Diff hygiene:** no unrelated churn, dead code, duplicate helpers or speculative abstractions.
 
-### 2. Dual-DB & Persistence Safety
-- Compatible with **both PostgreSQL and MSSQL** (`columnType()`, `BaseTypeormMigration`, safe EF Core LINQ, boolean vs bit, case sensitivity).
-- Migration has working `down()` rollback on both DBs; no editing already-deployed migrations.
-- Multi-write flows wrapped in `@Transactional()` or explicit unit-of-work; no partial corruption on failure.
-
-### 3. Domain & Edge-Case Correctness
-- **Payroll/Tax:** exact `decimal` arithmetic, rounding rules, bracket boundaries, zero/negative/pro-rata values.
-- **Time Tracking:** `TZ=UTC`, cross-midnight shifts, DST/timezone offsets, GPS null/boundary handling.
-- **Dynamic Import:** empty rows, cached Excel formulas, date serials, partial row failures.
-
-### 4. Performance & Reliability
-- No N+1 queries inside loops; bounded queries (pagination/chunking); proper indexes for new filters.
-- Async jobs (BullMQ/RabbitMQ/webhooks) are idempotent and handle retries safely.
-- No swallowed errors (`catch {}` without logging/rethrow) and no `console.*`.
-
-### 5. Cross-Repo Contract Integrity
-- Verify BE DTO/enum/event changes match `hrforte-web-app`, `hrf-back-dnc`, and `time-tracker-api`.
-
-### 6. Diff Hygiene (Unslop Check)
-- No unrelated formatting churn, dead code, duplicate helpers, or speculative abstractions.
-
-## Output Format
-- **Verdict:** `APPROVED` or `CHANGES_REQUESTED`
-- **CRITICAL** (blocks merge — must cite `file:line`, failure scenario, minimal fix)
-- **WARNING** (fix or document rationale)
-- **INFO** (optional improvement)
+## Output
+Short Markdown, then one fenced JSON block (the schema `council review` parses):
+`{"verdict": "APPROVED|CHANGES_REQUESTED", "checked": [...], "findings": [{"severity": "CRITICAL|WARNING|INFO",
+"repo", "file", "line", "title", "scenario", "fix"}]}`. Each finding needs a concrete failure scenario.
+If the change is solid, list what you checked instead of inventing nits.

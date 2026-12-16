@@ -1,28 +1,26 @@
 ---
 name: session-handoff
-description: Generate a structured 6-section session handoff and persistent markdown plan so long or multi-session tasks survive context resets, /clear, or switching between Antigravity, Claude Code, and Codex. Inspired by Marc Taccolini + planning-with-files.
+description: Write a verified 6-section handoff so work survives context resets or moves between Claude Code, Codex and Antigravity, or between machines. Use when the user says wrap up, handoff, pause, "để mai", before /compact or /clear, or when switching tool or machine mid-task.
 metadata:
-  source: hrforte-core
+  source: ai-hq
 ---
 
-# Session Handoff & Persistent Memory
+# Session handoff
 
-Eliminate "codebase archaeology" when wrapping up a session, hitting context limits, or handing work from one AI model to another.
+Write to `_ai-hq/tasks/<TASK_ID>/handoff-<YYYYMMDD-HHMM>.md` (sibling folder of the repos). Without a council task,
+write it to the repo's own plan/notes location the user names.
 
-## When to Use
-- User says "wrap up", "handoff", "close session", or before `/compact` / `/clear`.
-- Switching execution across Antigravity, Claude Code, and Codex.
-- Pausing a multi-repo task mid-implementation.
+## Six sections
+1. **Goal and state:** task ID, branch per repo, output of `council next --task-id <ID>`, `git status` summary.
+2. **Done (verified only):** files and symbols changed, checks run with exit codes (link the `04-impl-log.md` run).
+3. **Decisions and why:** chosen design, rejected alternatives, so nobody reopens them.
+4. **Remaining work:** ordered checklist with file paths; open questions for the user.
+5. **Watch-outs:** traps found (MSSQL quirk, cache key, contract dependency, flaky test).
+6. **Resume prompt:** one copy-paste instruction for the next session.
 
-## 6-Section Handoff Structure
-Write the handoff into the active Blackboard (`e:\Zigvy\_ai-hq\tasks\<TASK_ID>\handoff-<YYYYMMDD-HHMM>.md`) or update `04-impl-log.md`:
+## Integrity check
+Before saving, compare every claim with `git status` and `git diff --stat`. Never record planned edits as done.
 
-1. **Goal & Current State:** Task ID, branch name(s) per repo, current stage (1–6), and exact `git status` summary.
-2. **Completed Work (Verified Only):** Exact file paths + symbols changed + verification commands and exit codes already passed.
-3. **Key Decisions & Rationale:** Architectural choices made and rejected alternatives (so the next session never re-litigates solved questions).
-4. **Remaining Work & Blockers:** Ordered checklist of exact next steps with file paths; list any open user decisions.
-5. **Known Risks / Watch-Outs:** Subtle traps discovered (e.g., MSSQL quirk, cache key, cross-repo contract dependency).
-6. **Exact Resume Command:** Single copy-pasteable starting instruction for the next agent session.
-
-## Integrity Check (Mirror Look)
-Before saving the handoff, verify every claim against disk (`git status`, `git diff --stat`) — never record planned edits as completed edits.
+## Moving to the other machine
+Commit and push the work branch only after the user confirms (house rule). `_ai-hq/tasks/` is git-ignored and does not
+travel: copy the handoff file yourself or paste its resume prompt.

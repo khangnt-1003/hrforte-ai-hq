@@ -12,16 +12,20 @@ dotnet build HRF3.sln
 # Run main API
 dotnet run --project HRForte.Api2/HRForte.Api.csproj
 
-# Run existing xUnit test suites
+# Run the xUnit projects that cover what you changed (council picks them for you)
+../_ai-hq/scripts/council.sh verify --repos hrf-back-dnc
+# Or one project by hand, e.g.
 dotnet test HRForte.Service.Philippines.Tests/HRForte.Service.Philippines.Tests.csproj
-dotnet test HRForte.Service.Thailand.Tests/HRForte.Service.Thailand.Tests.csproj
 ```
+
+Test projects: `HRForte.Service.{Brazil,CostaRica,Ecuador,Hongkong,Indonesia,Malaysia,Philippines,Taiwan,Thailand}.Tests`,
+`HRForte.Service2.Tests`, `HRForte.Tests`. No test project yet: Vietnam, Singapore, Cambodia, Generic.
 
 ## Architecture & Module Map
 
 ```text
 Controller (HRForte.Api2)
-  -> Service (HRForte.Service2 or HRForte.Service.{VN|PH|MY|SG|HK|TH|KH|Generic})
+  -> Service (HRForte.Service2 or HRForte.Service.{Country} or HRForte.Service.Generic)
   -> Repository (HRForte.Model2/Repositories)
   -> AppDbContext (EF Core: PostgreSQL OR MSSQL) + Redis + MongoDB
 ```
@@ -36,7 +40,7 @@ Controller (HRForte.Api2)
 1. **Dual-DB (PostgreSQL + MSSQL):** Controlled by `AppConfiguration:Database` (`"PG"` or `"MSSQL"`). Never hardcode single-DB SQL syntax.
 2. **Multi-Tenant Security:** Every company-scoped query MUST enforce `CompanyID`. Controllers MUST extend `BaseController` and check `AllowView`/`AllowCreate`/`AllowEdit`/`AllowDelete`/`AllowFullAccess` with `_modName`.
 3. **Encrypted Connection Strings:** Connection strings in `appsettings*.json` are AES-encrypted (`DBSTRING_ENCRYPT_KEY`). NEVER store or log plaintext connection strings.
-4. **Payroll Math Safety:** Most modules outside PH/TH tax are untested — write an xUnit **characterization test** before modifying statutory/payroll calculation logic.
+4. **Payroll Math Safety:** Coverage is partial and Vietnam, Singapore, Cambodia and Generic have no test project. Write an xUnit **characterization test** before modifying statutory/payroll calculation logic (`payroll-statutory-math`). Active runners are `PayrollRunner{CC}2.cs`/`PayrollRunner{CC}.cs`; files under `_Excluded/` are legacy and not compiled.
 5. **Multi-Repo Contracts:** When changing DTOs, status codes, or shared DB tables used by `hr-leave-module` (e.g., Dynamic Import DNC schema) or `hrforte-web-app`, load `cross-repo-contract`.
 
 ## Load These Skills When Relevant
@@ -48,4 +52,7 @@ Controller (HRForte.Api2)
 | Country payroll runners & statutory tax/OT math | `payroll-statutory-math` |
 | `BaseController`, RBAC (`GOLD..BRONZE`), `DepInject.cs`, repos | `hrf-dotnet-auth-di` |
 | Payslip / report PDF rendering (QuestPDF vs iTextSharp) | `pdf-reporting-questpdf` |
-| Multi-model council, impact analysis, review, safety | `council`, `blast-radius`, `tdd-characterization`, `adversarial-review`, `safety-guardrails`, `cross-repo-contract` |
+| Multi-model council, impact analysis, review, safety | `council`, `blast-radius`, `tdd-characterization`, `verify-runtime`, `adversarial-review`, `safety-guardrails`, `cross-repo-contract` |
+
+## House rule
+Ask the user before every `git commit`, `git push`, deploy merge and PR. Deploy is one-way: release branch -> `deployment/*`.

@@ -1,6 +1,6 @@
 ---
 name: hrf-dotnet-auth-di
-description: Rules for BaseController JWT/RBAC permissions (GOLD to BRONZE), MOD_* constants, CompanyID repository scoping (IBasicRepositoryAsync2 vs IAppRepositoryAsync2), DepInject.cs registration, and AES connection string security in hrf-back-dnc.
+description: BaseController JWT/RBAC (GOLD to BRONZE), MOD_* constants, CompanyID repository scoping (IBasicRepositoryAsync2 vs IAppRepositoryAsync2), DepInject.cs registration and AES connection-string rules in hrf-back-dnc. Use when adding or changing a controller, endpoint, permission check, repository or service registration.
 metadata:
   source: project
 ---

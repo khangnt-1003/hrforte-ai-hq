@@ -1,64 +1,66 @@
 ---
 name: council
-description: Orchestrate the HRForte multi-model AI Engineering Team (Antigravity Lead + Claude Architect + Codex Critic) across hr-leave-module, hrf-back-dnc, time-tracker-api, and hrforte-web-app. Use when starting a ClickUp task, new feature, complex bug, or production hotfix requiring multi-model debate, plan approval, implementation, cross-model review, and staged release.
+description: Run an HRForte task through the multi-model AI council (Claude architect, Codex critic, Antigravity lead, with automatic fallback when a model is out of quota) and two human gates. Use when starting a ClickUp feature, bug or hotfix, or when the user gives a requirement directly in chat without a ClickUp task, for hr-leave-module, hrf-back-dnc, time-tracker-api or hrforte-web-app; when the user says "council"; or to know the current stage/gate of a task. Not for one-line fixes or questions.
 metadata:
-  source: hrforte-core
+  source: ai-hq
 ---
 
-# HRForte Multi-Model AI Council Workflow
+# HRForte multi-model council
 
-Coordinates **Antigravity** (Lead / FE / Browser QA / Release), **Claude Code** (Principal BE Architect), and **Codex CLI** (Adversarial Critic & Edge-Case Hunter) via the shared Blackboard at `<WORKSPACE>/_ai-hq/tasks/<TASK_ID>/`.
+The CLI lives in `_ai-hq/scripts/` next to the company repos (the workspace). Call it as
+`../_ai-hq/scripts/council.sh <command>` (macOS/Linux) or `..\_ai-hq\scripts\council.ps1 <command>` (Windows).
+State lives in `_ai-hq/tasks/<TASK_ID>/` (git-ignored). **Always start with `council next --task-id <ID>`**:
+it reads the state and prints the one next step, so you never guess the stage.
 
-> Cross-platform scripts live in `<WORKSPACE>/_ai-hq/scripts/`:
-> - **Windows:** `powershell -ExecutionPolicy Bypass -File <WORKSPACE>\_ai-hq\scripts\council.ps1 ...`
-> - **macOS (iMac):** `<WORKSPACE>/_ai-hq/scripts/council.sh ...`
+## Rules nobody skips
+1. **Human Gate #1 (plan)** and **Human Gate #2 (release)** are approved by the user, never by you.
+   `council approve` always asks the user. Approvals are tied to a sha256: editing the plan or the code
+   afterwards makes them STALE. At push time the guard fingerprints the commit being pushed, so commit exactly
+   the reviewed working tree. `--dry-run` output never counts as evidence for Gate #2.
+2. **Every `git commit`, `git push`, deploy merge and `gh pr create` is run by Claude Code and confirmed by the
+   user**, one by one, even after Gate #2. The guard hook asks; Codex/Antigravity cannot run them (hand off).
+3. The author of the code never reviews it alone: `council review --author <you>` picks other models.
+4. Deploy is one-way: release branch -> `deployment/{dev,mia,map-stag}`. Never the reverse. End on the release branch.
 
-## Hard Governance Rules
-1. **Two Mandatory Human Gates:**
-   - **Human Gate #1:** STOP and ask the user to approve `03-plan.md` before writing production code.
-   - **Human Gate #2:** STOP and ask the user to approve `05-review.md` + `06-release.md` before `git push`, deployment branch merges (`dev`/`mia`/`map-stag`), or `gh pr create`.
-2. **Never Mark Your Own Homework:** Code written by Claude MUST be reviewed by Codex (and vice versa). UI changes in `hrforte-web-app` MUST be verified in a real browser.
-3. **Max 2 Debate Rounds:** No rambling AI-to-AI chat. Every round outputs *Assumptions, Concrete Recommendation, Risks (`file:line`)*.
-4. **One-Way Deploy Only:** NEVER merge `deployment/*` back into a feature/release branch. Always checkout back to `<RELEASE_BRANCH>` across every touched repo.
+## Lanes (choose at `init`, by blast radius)
+| Lane | When | Ceremony |
+|---|---|---|
+| `S` | one repo, no contract/schema/payroll/auth change | proposal + critique, 1 reviewer |
+| `M` (default) | normal feature/bug | research + proposal + critique + synthesis, 2 reviewers |
+| `L` | cross-repo contract, schema, payroll/tax, money, auth | M + architect rebuttal round |
+| `H` (hotfix) | production incident | no research, short debate, 2 reviewers, gates kept |
 
-## 6-Stage Execution Procedure
+## Stages
+1. Start the task, one of:
+   - From ClickUp: read the task with your ClickUp connector, save its name + description + ACs to a file, then
+     `council init -t CU-<id> --request-file <file> --repos ... --lane M --branch <release-branch>`
+     (or `--clickup <id|url>` when `CLICKUP_API_TOKEN` is set).
+   - **No ClickUp task, the user just tells you what they want**: write their words to a file and run
+     `council init --request-file <file> --repos ... --lane <S|M|L|H>` (task id `REQ-<date>-<slug>` is generated).
+   - By hand: `council init -t <ID> --title "..." --repos ...`, then the user fills `00-brief.md`.
+   With a request, the lead model drafts `00-brief.md`. **Show the draft to the user, apply their corrections,
+   and stop**: the user confirms it (`council confirm-brief -t <ID>`; the guard asks them) before research.
+2. `council research` (lead reads the repos read-only -> `01-research.md`). Use `council blast <Symbol>` for exact
+   cross-repo references, then `blast-radius` and `cross-repo-contract`.
+3. `council debate` -> `02-debate.md` + `03-plan.md`. Summarize the plan for the user and **stop at Gate #1**.
+4. Implement exactly the plan with `tdd-characterization`, `unslop-refactor` and the repo's own skills.
+5. `council verify` (non-mutating checks from `config/repos.json`, results appended to `04-impl-log.md`)
+   plus browser QA for `hrforte-web-app` UI changes.
+6. `council review --author <claude|codex|agy>` -> `05-review.md` + `findings.json`. Fix every CRITICAL,
+   `council triage --id R1-2 --status fixed`, verify and review again.
+7. **Stop at Gate #2.** Show `04-impl-log.md`, `05-review.md`, `06-release.md`. After the user approves:
+   commit -> push -> deploy (the repo's `deploy` skill) -> PR to `develop`; each step asks the user.
+8. Fill `07-retro.md` (lessons to promote into skills), then `council close`.
 
-### Stage 1: Intake & Multi-Repo Research
-1. Initialize the Blackboard:
-   - Windows: `powershell -ExecutionPolicy Bypass -File ..\_ai-hq\scripts\council.ps1 init -TaskId <TASK_ID> -Title "<TITLE>" -Mode <feature|bug|hotfix> -Repos <repo1,repo2>`
-   - macOS: `../_ai-hq/scripts/council.sh init --task-id <TASK_ID> --title "<TITLE>" --mode <feature|bug|hotfix> --repos <repo1,repo2>`
-2. Fill `00-brief.md` from the ClickUp task (ACs, non-goals, affected repos, release branch).
-3. Inspect affected code across repos and run `blast-radius` + `cross-repo-contract`. Record evidence in `01-research.md`.
+## Models, quota and measurement
+- `council models`: who plays which role and the fallback chain. When a model hits its quota, the next profile in
+  the chain takes over automatically and the exhausted one cools down (default 60 min). Critic and reviewers are
+  never the architect/author and prefer another model family. `council models --reset` clears cooldowns.
+- `council doctor --live`: one tiny prompt per model to see which ones answer right now; shows `agy usage`.
+- `council metrics --days 30`: tasks, reviewer precision, model failures/quota, skill usage per tool, guard
+  decisions, plus suggestions. Triage every finding so the precision numbers mean something.
 
-### Stage 2: Structured Council Debate & Plan
-1. Run cross-model debate (Claude Round 1 Proposal -> Codex Round 1 Adversarial Critique):
-   - Windows: `powershell -ExecutionPolicy Bypass -File ..\_ai-hq\scripts\council.ps1 debate -TaskId <TASK_ID>`
-   - macOS: `../_ai-hq/scripts/council.sh debate --task-id <TASK_ID>`
-2. Synthesize accepted/rejected critiques in `02-debate.md` (Round 2) and write the single concrete, dependency-ordered plan in `03-plan.md`.
-3. **PAUSE AT HUMAN GATE #1:** Present a concise summary of `03-plan.md` + key trade-offs and wait for user approval.
-
-### Stage 3: Parallel Implementation
-1. Ensure every affected repo is on the same `<RELEASE_BRANCH>` (use `council.ps1 worktree` if parallelizing edits inside one repo).
-2. Load `tdd-characterization` and `unslop-refactor` + repo domain skills.
-3. Implement strictly per `03-plan.md`. Log changed files in `04-impl-log.md`.
-
-### Stage 4: Hard Verification Gate
-- Load `verify-runtime`. Run real build, lint, cycle check, unit tests, and Browser QA (for `hrforte-web-app`).
-- Paste exact commands and exit codes into `04-impl-log.md`.
-
-### Stage 5: Cross-Model Adversarial Review
-1. Run independent review across all affected repos:
-   - Windows: `powershell -ExecutionPolicy Bypass -File ..\_ai-hq\scripts\council.ps1 review -TaskId <TASK_ID> -Author <claude|codex|antigravity>`
-   - macOS: `../_ai-hq/scripts/council.sh review --task-id <TASK_ID> --author <claude|codex|antigravity>`
-2. Load `adversarial-review`. Fix EVERY `CRITICAL` finding and re-verify before proceeding.
-
-### Stage 6: Controlled Release Pipeline
-1. **PAUSE AT HUMAN GATE #2:** Show verification evidence (`04-impl-log.md`), review verdict (`05-review.md`), and exact git/deploy/PR actions in `06-release.md`.
-2. After approval:
-   - Conventional commit & push `<RELEASE_BRANCH>`.
-   - Deploy sequentially (`dev` -> `mia` -> `map-stag`) following `deploy` rules and checkout back to `<RELEASE_BRANCH>`.
-   - Create GitHub PR into `develop` via `gh pr create --base develop` using the `pr` template + ClickUp link + verification summary.
-   - Suggest `/docs` if architecture or domain rules changed.
-
-## Hotfix Fast-Track
-For urgent production hotfixes (`-Mode hotfix`): compress Stage 2 to 1 concise critique pass, but **NEVER skip** `blast-radius`, `verify-runtime`, `adversarial-review`, or the two Human Gates.
+## Working with feature-spec-to-code (hr-leave-module, hrforte-web-app)
+If the feature already has a `feature-spec-to-code` folder with `state.json`, **that skill owns the phases and
+gates**. Do not create a second council task for the same work. Use council only as an extra opinion:
+`council debate` before its Gate 2, or `council review` as an extra cross-model reviewer.

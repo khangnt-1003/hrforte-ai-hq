@@ -1,6 +1,6 @@
 ---
 name: time-tracking-utc-gps
-description: Rules for clock-in/clock-out timestamps (TZ=UTC), cross-midnight shifts, timezone offsets, GPS location verification (geolib), and mandatory audit trails in time-tracker-api.
+description: Clock-in/out timestamps (TZ=UTC), cross-midnight shifts, timezone offsets, GPS/geofence checks (geolib) and mandatory audit trails in time-tracker-api. Use when changing time entries, schedules, overtime logs, location checks or their audits.
 metadata:
   source: project
 ---

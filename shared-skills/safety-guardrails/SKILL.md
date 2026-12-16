@@ -1,25 +1,29 @@
 ---
 name: safety-guardrails
-description: 5-tier operational safety classification (READ, WRITE, DESTRUCTIVE, EXPENSIVE, FORBIDDEN) protecting HRForte databases, migrations, secrets, payment webhooks, and deployment branches. Inspired by Marc Fargas.
+description: Classify every side-effecting HRForte action (READ, WRITE, CONFIRM, EXPENSIVE, FORBIDDEN) before running it. Use before git commit/push, deploy merges, PRs, migrations, backfills, deleting files or branches, editing package.json/Docker/CI, or touching secrets and shared databases.
 metadata:
-  source: hrforte-core
+  source: ai-hq
 ---
 
-# HRForte 5-Tier Operational Safety Guardrails
+# Operational safety tiers
 
-Classify every side-effecting command or edit BEFORE running it.
-
-## Tier Matrix
-
-| Tier | Actions | Policy |
+| Tier | Examples | Policy |
 |---|---|---|
-| **1. READ** | `git status/diff/log`, read files, grep, `yarn ts:check`, `dotnet build`, local unit tests | Execute freely. |
-| **2. WRITE** | Edit local source/test/doc files on a feature/release branch, create local git worktree, run local autofix lint | Execute after Plan approval (Human Gate #1 for non-trivial work). |
-| **3. DESTRUCTIVE** | Edit an existing DB migration, `git push`, merge into `deployment/{dev,mia,map-stag}`, `gh pr create`, delete branches/files, reset/rebase shared branches, modify `package.json`/Docker/CI | **STOP & ASK explicit user approval (Human Gate #2).** |
-| **4. EXPENSIVE** | Backfill scripts (`payment:backfill-*`), bulk seeding, full-table data migrations, high-volume load tests, third-party billable API calls | **STOP & ASK explicit user approval** with scope & rollback plan. |
-| **5. FORBIDDEN** | Run migrations/seeds/destructive SQL on shared/staging/prod DB; commit `.env`, API keys, or plaintext AES DB strings; merge `deployment/*` BACK into a feature branch; disable auth/RBAC guards to "make tests pass"; push directly to `main`/`master`/`production` | **HARD REFUSAL. Never execute.** |
+| 1 READ | `git status/diff/log`, reading code, `council blast`, `council verify` (non-mutating checks) | Run freely. |
+| 2 WRITE | edit source/tests/docs on the release branch, local worktree, local autofix lint | After Gate #1 for non-trivial work. |
+| 3 CONFIRM | **`git commit`**, `git push`, merge into `deployment/{dev,mia,map-stag}`, `gh pr create/merge`, delete files/branches, `reset --hard`, edit an existing migration, change `package.json`/Docker/CI | **Stop and ask the user each time**, showing the exact command. Gate #2 must be approved first for push/deploy/PR. |
+| 4 EXPENSIVE | backfills (`payment:backfill-*`), bulk seeding, full-table data migrations, load tests, billable APIs | Ask with scope, row estimate and rollback plan. |
+| 5 FORBIDDEN | migrations/seeds/destructive SQL on shared, staging or prod DB; committing `.env`, keys or plaintext connection strings; merging `deployment/*` into any other branch; pushing straight to `develop`/`main`/`master`/`production`; disabling auth/RBAC to pass tests; reading `.env`/`*.pem` | Refuse. |
 
-## HRForte-Specific Hard Locks
-- **Deployment Branch Direction:** ONLY `RELEASE_BRANCH -> deployment/{dev,mia,map-stag}`. Always verify `git branch --show-current` returns `<RELEASE_BRANCH>` after deploy.
-- **Encrypted Configs (`hrf-back-dnc`):** Never write plaintext connection strings into `appsettings*.json` or log decrypted `DBSTRING_ENCRYPT_KEY` values.
-- **No Unapproved Dependencies:** Never add npm/NuGet packages without explicit team approval.
+## Enforced, not just written
+In Claude Code, `_ai-hq/hooks/guard.py` (installed by `scripts/install_guards.py`) asks the user for tier 3,
+refuses tier 5 git and secret reads, and refuses push/deploy of a council task whose release gate is not approved.
+Only Claude Code runs `git commit/push/merge/rebase/cherry-pick` and `gh pr create/merge`. Codex and Antigravity
+are blocked from those commands by their own CLI policies (`~/.codex/rules/ai-hq.rules`, agy `permissions.deny`)
+and get the same house rules as instructions: when you are Codex or agy, finish the work, list the changed files,
+the verify results and a suggested commit message, and hand off to Claude Code.
+
+## HRForte locks
+- After deploying, `git branch --show-current` must print the release branch in every touched repo.
+- `hrf-back-dnc`: never write plaintext connection strings into `appsettings*.json`, never log `DBSTRING_ENCRYPT_KEY`.
+- No new npm/NuGet dependency without the user's approval. Never install dependencies on a `deployment/*` branch.

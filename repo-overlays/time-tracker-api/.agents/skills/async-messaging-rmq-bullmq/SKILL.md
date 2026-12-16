@@ -1,6 +1,6 @@
 ---
 name: async-messaging-rmq-bullmq
-description: Rules for RabbitMQ/AMQP messaging, BullMQ queues, and outbound webhooks (webhook-setting) in time-tracker-api, ensuring idempotency, retry safety, and contract compatibility with hr-leave-module.
+description: RabbitMQ/AMQP, BullMQ and outbound webhook (webhook-setting) rules in time-tracker-api: idempotency, retries, dead-lettering, payload compatibility with hr-leave-module. Use when adding or changing a queue, consumer, producer, job payload or webhook.
 metadata:
   source: project
 ---

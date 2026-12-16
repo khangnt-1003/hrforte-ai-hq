@@ -1,63 +1,106 @@
 # HRForte AI Engineering HQ (`_ai-hq`)
 
-Trung tâm điều phối nhóm AI đa-subscription (**Antigravity + Claude Code + Codex CLI**) cho hệ sinh thái HRForte:
-- `e:\Zigvy\hr-leave-module` — HRForte Services API (NestJS 11, TypeORM PG/MSSQL, BullMQ, Stripe/Airwallex)
-- `e:\Zigvy\hrf-back-dnc` — HRForte Core API (.NET 6 / C#, EF Core PG/MSSQL, 7-country Payroll, MongoDB, Redis)
-- `e:\Zigvy\time-tracker-api` — HRForte E-Smart Time API (NestJS 10, TypeORM PG + Mongoose MongoDB, RabbitMQ, BullMQ)
-- `e:\Zigvy\hrforte-web-app` — HRForte Web App (React 16.14 + TS/JS + Webpack 5 + Ant Design v4)
+Điều phối 3 model (**Claude Code**, **Codex CLI**, **Antigravity `agy`**) cho các repo HRForte nằm **cùng cấp**
+với thư mục này (trên iMac: `/Users/admin/Public/`):
 
-## 1. Kiến trúc tổ chức
+| Repo | Stack |
+|---|---|
+| `hr-leave-module` | HRForte Services API: NestJS 11, TypeORM PG/MSSQL, BullMQ, Stripe/Airwallex |
+| `hrf-back-dnc` | HRForte Core API: .NET 6, EF Core PG/MSSQL, payroll 12 quốc gia, MongoDB, Redis |
+| `time-tracker-api` | E-Smart Time API: NestJS 10, TypeORM PG + Mongoose, RabbitMQ, BullMQ |
+| `hrforte-web-app` | Web App: React 16.14, TS/JS, Webpack 5, Ant Design 4, Jest + Playwright |
 
-| Role | Tool / Subscription | File Charter | Nhiệm vụ chính |
-|---|---|---|---|
-| **Engineering Lead / QA / Release** | Antigravity IDE | `roles/lead-antigravity.md` | Nhận ClickUp task, research đa repo, chốt Plan, code FE, Browser QA, deploy `dev`/`mia`/`map-stag`, tạo PR `develop`. |
-| **Principal Architect & Core BE** | Claude Code (`claude`) | `roles/architect-claude.md` | Blast-radius, kiến trúc BE phức tạp (NestJS / .NET Payroll / Dual-DB), TDD/characterization tests, review code do Codex/Antigravity viết. |
-| **Adversarial Critic & Edge-Case Hunter** | Codex CLI (`codex`) | `roles/critic-codex.md` | Phản biện thiết kế trước khi code (PG/MSSQL, `CompanyID`, rounding, concurrency), review độc lập diff của Claude/Antigravity, hotfix nhanh. |
+Danh sách repo, lệnh verify và model cho từng vai nằm ở **`config/repos.json`**. `hr-frontend-app` và `hrforte-tools`
+có sẵn trong file đó nhưng đang `enabled: false`; đổi thành `true` nếu muốn quản lý.
 
-## 2. Cài đặt 1 lần trên Windows
+**Đọc `docs/ARCHITECTURE.md`** để hiểu flow, bản đồ code và lý do gate không thể bị lách.
 
+## Quy tắc vàng (có cơ chế chặn thật)
+1. **Mọi `git commit`, `git push`, deploy (merge vào `deployment/*`) và `gh pr create` đều do Claude Code làm và
+   hỏi anh trước.** Codex/agy bị chính CLI của chúng chặn các lệnh này và bàn giao lại cho Claude Code.
+2. **2 human gate**: plan (Gate 1) và release (Gate 2). Chỉ anh duyệt được. Approval gắn sha256, nên sửa plan
+   hoặc code sau khi duyệt thì approval thành STALE. Khi push, guard so **commit được push** với code đã duyệt.
+   Kết quả `--dry-run` không bao giờ được tính là bằng chứng cho Gate 2.
+3. **Không tự chấm bài:** model viết code không review code của mình.
+4. **Deploy một chiều:** release branch -> `deployment/{dev,mia,map-stag}`. Không bao giờ merge ngược. Deploy xong
+   phải checkout lại release branch.
+5. Không đọc `.env*`/`*.pem`, không chạy migration/seed lên DB dùng chung, staging hay prod.
+
+## Cài đặt (1 lần mỗi máy)
+
+macOS:
+```bash
+cd /Users/admin/Public            # thư mục cha chứa các repo
+git clone <repo-private-cua-anh> _ai-hq   # nếu chưa có
+./_ai-hq/scripts/bootstrap-machine.sh
+```
+Windows (PowerShell):
 ```powershell
-# 1. Cài Antigravity CLI (agy) và đăng nhập tài khoản Google
-irm https://antigravity.google/cli/install.ps1 | iex
-agy
+cd E:\Zigvy
+.\_ai-hq\scripts\bootstrap-machine.ps1
+```
+Bootstrap sẽ: kiểm tra CLI (`git`, `python 3.9+`, `node`, `claude`, `codex`, `agy`, `gh`), sync skills vào mọi repo
+**và mọi worktree** (chỉ local, `git status` công ty vẫn sạch), cài guard, kiểm tra skill lỗi thời, và báo repo nào đang
+đứng trên `deployment/*`. Chạy lại bao nhiêu lần cũng được.
+Sau khi cài guard, **khởi động lại các phiên Claude Code** đang mở để nạp hook.
 
-# 2. Cài OpenAI Codex CLI (dùng tài khoản ChatGPT Plus/Pro)
-npm install -g @openai/codex
-codex login
-
-# 3. Cài GitHub CLI để tạo PR vào develop
-winget install --id GitHub.cli
-gh auth login
-
-# 4. Đồng bộ Core Skills sang toàn bộ 4 repo (ẩn sạch khỏi git status repo công ty)
-powershell -ExecutionPolicy Bypass -File e:\Zigvy\_ai-hq\scripts\bootstrap-machine.ps1
+Tuỳ chọn alias (`~/.zshrc`):
+```bash
+alias council="/Users/admin/Public/_ai-hq/scripts/council.sh"
+alias sync-ai="/Users/admin/Public/_ai-hq/scripts/sync-skills.sh"
 ```
 
-## 3. Vận hành hằng ngày với `council.ps1` (hoặc `council.sh` trên iMac)
+## Làm việc hằng ngày
 
-```powershell
-# 1. Khởi tạo thư mục Blackboard cho task ClickUp (feature hoặc hotfix)
-powershell -ExecutionPolicy Bypass -File e:\Zigvy\_ai-hq\scripts\council.ps1 init -TaskId CU-86eq12345 -Title "Fix OT calculation" -Mode feature -Repos hr-leave-module,hrf-back-dnc
-
-# 2. Điền 00-brief.md -> Dùng agy đọc đa repo & tự tạo 01-research.md + blast-radius
-powershell -ExecutionPolicy Bypass -File e:\Zigvy\_ai-hq\scripts\council.ps1 research -TaskId CU-86eq12345
-
-# 3. Chạy Council Debate đủ 3 model (Claude Proposal -> Codex Critique -> agy Synthesis + 03-plan.md)
-powershell -ExecutionPolicy Bypass -File e:\Zigvy\_ai-hq\scripts\council.ps1 debate -TaskId CU-86eq12345
-
-# 4. [HUMAN GATE #1] Bạn duyệt 03-plan.md -> Triển khai song song theo từng repo (hoặc worktree)
-
-# 5. Sau khi implement + verify pass -> Chạy Cross-Model Review 3 chiều (author claude -> codex + agy review)
-powershell -ExecutionPolicy Bypass -File e:\Zigvy\_ai-hq\scripts\council.ps1 review -TaskId CU-86eq12345 -Author claude
-
-# 6. [HUMAN GATE #2] Bạn duyệt 05-review.md -> Commit, Push, Deploy (dev -> mia -> map-stag) & PR vào develop
-
-# Xem trạng thái tất cả tasks đang mở
-powershell -ExecutionPolicy Bypass -File e:\Zigvy\_ai-hq\scripts\council.ps1 status
+```bash
+council init  -t CU-86eq12345 --title "Fix OT rounding" --repos hr-leave-module,hrf-back-dnc --lane M --branch khang/fix/CU-86eq12345
+#   -> điền tasks/CU-86eq12345/00-brief.md
+#   hoặc để AI soạn brief từ yêu cầu:   --request "..." | --request-file yeu-cau.md | --clickup <id|url>
+council confirm-brief -t CU-86eq12345  # anh đọc/sửa brief AI soạn rồi xác nhận (bắt buộc trước research)
+council next  -t CU-86eq12345          # luôn cho biết bước tiếp theo
+council research -t CU-86eq12345       # agy đọc repo -> 01-research.md
+council blast  OvertimeRate -t CU-86eq12345   # mọi chỗ tham chiếu symbol ở mọi repo
+council debate -t CU-86eq12345         # Claude -> Codex [-> Claude] -> plan
+council approve -t CU-86eq12345 --gate plan       # HUMAN GATE 1 (anh gõ yes)
+#   ... implement ...
+council verify -t CU-86eq12345         # check không sửa file, ghi exit code vào 04-impl-log.md
+council review -t CU-86eq12345 --author claude    # codex + agy review song song
+council triage -t CU-86eq12345 --id R1-1 --status fixed
+council approve -t CU-86eq12345 --gate release    # HUMAN GATE 2
+#   commit / push / deploy / PR: từng lệnh sẽ hỏi anh
+council close  -t CU-86eq12345         # sau khi điền 07-retro.md
+council status                         # mọi task, stage, gate, CRITICAL đang mở
+council stats                          # model nào bắt bug thật (precision theo triage)
+council models                         # vai trò, chuỗi fallback, model nào đang hết quota (cooldown)
+council doctor --live                  # ping thật từng model + agy usage
+council metrics --days 30 --write      # báo cáo hiệu quả (task, reviewer, model, skill, guard) + gợi ý
 ```
 
-## 4. Quy tắc vàng bất di bất dịch
-1. **Không tự chấm bài mình:** Model viết code không được là reviewer duy nhất.
-2. **Tối đa 2 vòng tranh luận:** Không chat dài dòng — chỉ đưa *Assumptions, Risks, Concrete Recommendation*.
-3. **2 Human Gates bắt buộc:** Luôn dừng hỏi anh trước khi (1) bắt đầu sửa code từ `03-plan.md` và (2) chạy `git push` / `deploy` / `gh pr create`.
-4. **An toàn tuyệt đối:** Không bao giờ merge `deployment/*` ngược vào feature branch; không bao giờ chạy migration/query lên shared/prod DB.
+### Chưa có task ClickUp: giao việc thẳng cho nhóm AI
+Cách dễ nhất: nói với Claude Code trong repo, ví dụ *"Chạy council cho yêu cầu này, repo hr-leave-module, lane M:
+..."*. Claude lưu lời anh vào file, chạy `council init --request-file ...` (task id tự sinh `REQ-<ngày>-<slug>`),
+agy soạn `00-brief.md`, Claude đưa anh duyệt; anh sửa rồi xác nhận (`confirm-brief`), sau đó đi đúng flow ở trên.
+Tự làm tay: `council init --repos hr-leave-module --request "Thêm cột OT vào payroll report, chỉ PH"`.
+Có task ClickUp: nhờ Claude đọc bằng ClickUp connector, hoặc đặt `CLICKUP_API_TOKEN` rồi dùng `--clickup`.
+
+### Ai làm gì
+- **Claude Code**: điều phối, code, và là **người duy nhất commit / push / deploy / tạo PR** (hook hỏi anh từng lệnh).
+- **Codex, agy**: nghiên cứu, phản biện, review, có thể code; không commit/push (CLI của chúng chặn) mà bàn giao lại.
+- Model hết quota: model kế tiếp trong chuỗi làm thay tự động (xem `docs/ARCHITECTURE.md` mục 7).
+Windows: thay `council` bằng `.\_ai-hq\scripts\council.ps1`.
+
+Hotfix: `--mode hotfix` (tự chọn lane H: không research, debate ngắn, vẫn 2 reviewer và vẫn đủ 2 gate).
+
+## Đồng bộ giữa 2 máy
+- Sửa skill/role/script ở máy A: commit và push `_ai-hq` (repo cá nhân, sau khi anh duyệt).
+- Máy B: `git pull` rồi `./scripts/sync-skills.sh` (hoặc `bootstrap-machine` nếu có thay đổi guard).
+- `tasks/` bị `.gitignore`: spec ClickUp và diff công ty không bao giờ lên GitHub cá nhân. Muốn chuyển task dở dang
+  sang máy khác thì dùng skill `session-handoff`.
+
+## Phát triển `_ai-hq`
+```bash
+python3 -m unittest discover -s tests    # toàn bộ test, repo git giả trong thư mục tạm
+python3 scripts/check_skills.py          # skill còn khớp repo thật không
+python3 scripts/install_guards.py --uninstall   # gỡ guard nếu cần
+```
+Gửi code công ty cho cả Anthropic, OpenAI và Google: hãy chắc chính sách công ty cho phép.

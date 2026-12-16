@@ -8,11 +8,13 @@ See also [`README.md`](./README.md), [`GUIDELINE.md`](./GUIDELINE.md), and [`FOL
 
 ```bash
 yarn start:dev              # dev server (sets TZ=UTC — required)
-yarn build                  # nest build (also checks TypeScript compilation)
-yarn lint                   # eslint --fix across src/apps/libs/test
+yarn build                  # nest build: DELETES and rebuilds dist/ (deleteOutDir) - not a verify step
+yarn tsc --noEmit --incremental false -p tsconfig.json   # type check without touching dist/ or tsbuildinfo
+yarn lint                   # eslint --fix (REWRITES files): for checks use `yarn eslint <files>` or council verify
 yarn check:no-cycle         # madge circular dependency check
 yarn test [path|-t name]    # Jest unit tests
 yarn migration:create       # TypeORM migration scaffolder
+../_ai-hq/scripts/council.sh verify --repos time-tracker-api   # non-mutating typecheck/lint/cycle/related tests
 ```
 
 ## Architecture Snapshot
@@ -40,4 +42,7 @@ yarn migration:create       # TypeORM migration scaffolder
 | Clock-in/out, `TZ=UTC`, cross-midnight shifts, `geolib` GPS, audits | `time-tracking-utc-gps` |
 | RabbitMQ/AMQP, BullMQ queues, webhooks, idempotency | `async-messaging-rmq-bullmq` |
 | `ownership-checker`, RBAC, API keys, throttling | `est-rbac-ownership` |
-| Multi-model council, impact analysis, review, safety | `council`, `blast-radius`, `tdd-characterization`, `adversarial-review`, `safety-guardrails`, `cross-repo-contract` |
+| Multi-model council, impact analysis, review, safety | `council`, `blast-radius`, `tdd-characterization`, `verify-runtime`, `adversarial-review`, `safety-guardrails`, `cross-repo-contract` |
+
+## House rule
+Ask the user before every `git commit`, `git push`, deploy merge and PR. Deploy is one-way: release branch -> `deployment/*`; after deploying, check out the release branch again (never leave the repo on `deployment/*`).

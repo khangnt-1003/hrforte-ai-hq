@@ -1,30 +1,31 @@
 ---
 name: tdd-characterization
-description: Enforce Red-Green-Refactor TDD for new features/bugs and Characterization Tests before editing untested legacy code (especially hrf-back-dnc payroll runners and large legacy services). Combines Superpowers TDD + Lauren Tan discipline.
+description: Red-green-refactor for new logic and bug fixes, and characterization tests before changing untested legacy code (country payroll runners, statutory tax, leave accrual, time-entry math, payments, dynamic import). Use when implementing a fix or feature in business logic, or before editing code that has no tests.
 metadata:
-  source: hrforte-core
+  source: ai-hq
 ---
 
-# TDD & Legacy Characterization Testing
+# TDD and characterization tests
 
-Never modify critical business logic (payroll, statutory tax, leave accrual, time-entry calculation, payment flows, dynamic import) without an automated safety net.
+## Track A: new logic or bug fix
+1. **Red:** a focused test that reproduces the bug or states the new behaviour. Run it and see it fail for the right reason.
+2. **Green:** the smallest production change that passes it.
+3. **Refactor** with tests green.
+4. **Edges:** null/empty, 0, negative, cross-midnight UTC, bracket boundaries, other company's data.
 
-## Track A: New Logic or Bug Fixes (Strict Red -> Green -> Refactor)
-1. **RED:** Write a focused unit test that reproduces the bug or specifies the new behavior. Run it and **observe it FAIL for the expected reason**.
-2. **GREEN:** Write the minimal production code to make the test pass. Do not add unrelated changes.
-3. **REFACTOR:** Clean up while keeping all tests green.
-4. **EDGE CASES:** Add boundary cases (null/empty, 0, negative, cross-midnight UTC, tax bracket boundary, wrong `CompanyID`).
+## Track B: untested legacy code (characterize first)
+1. Pin today's behaviour with representative inputs; it must **pass** on the current code.
+2. Make the change; intended differences fail, everything else stays green.
 
-## Track B: Untested Legacy Code (Characterization First)
-Especially critical for **`hrf-back-dnc`** (where most modules outside PH/TH tax are untested) and legacy services in `hr-leave-module` / `time-tracker-api`:
-1. Before changing existing code, write a **Characterization Test** that pins down current observable behavior with real/representative inputs (following `HRForte.Service.Philippines.Tests` / `HRForte.Service.Thailand.Tests` in-memory stub patterns for .NET, or Jest unit specs for NestJS).
-2. Run the characterization test and confirm it **PASSES** against current code.
-3. Now apply your bugfix or refactor and prove intentional changes while confirming unchanged cases stay green.
+## Where tests live (check before writing)
+- `hr-leave-module`, `time-tracker-api`: Jest specs next to the code (`*.spec.ts`); run related ones with
+  `council verify` (uses `jest --findRelatedTests`).
+- `hrf-back-dnc`: xUnit projects `HRForte.Service.{Brazil,CostaRica,Ecuador,Hongkong,Indonesia,Malaysia,Philippines,
+  Taiwan,Thailand}.Tests`, `HRForte.Service2.Tests`, `HRForte.Tests`. Vietnam, Singapore, Cambodia and Generic have
+  **no test project**: characterize in the closest project or add one (ask the user first: it changes the solution).
+- `hrforte-web-app`: Jest (`jest.config.js`, e.g. `src/modules/e-smart-time-new/__tests__`) for logic, Playwright
+  (`e2e/`, `npm run e2e:<project>`) for flows. UI-only changes still need a live browser check.
 
-## Track C: Frontend (`hrforte-web-app` — No Unit Test Runner)
-- Do NOT invent fake Jest commands (`hrforte-web-app` has no test framework).
-- Instead, define a concrete **Verification Script** (routes, user roles, input payloads, expected network calls, console-error check) and verify it live in the browser.
-
-## Hard Ban
-- Never mock away the exact unit under test just to force a green test.
-- Never claim "all tests pass" after running only 1 unrelated spec.
+## Hard bans
+- Never mock the unit under test to force green.
+- Never claim "all tests pass" after running one unrelated spec.
