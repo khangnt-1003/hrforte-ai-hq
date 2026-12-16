@@ -51,6 +51,17 @@ AGY_READ_ONLY_SETTINGS = {"permissions": {
                                        "git reset --hard", "git branch -D", "git checkout", "git switch",
                                        "gh pr create", "gh pr merge")],
 }}
+# Read-only git subcommands agy may also run as `git -C <repo> <sub>` (models like to name the repo explicitly).
+AGY_GIT_C_READ = ("diff", "log", "show", "status", "grep", "blame", "ls-files", "rev-parse", "merge-base")
+
+
+def agy_settings(dirs: list[str]) -> dict:
+    """Headless agy denies every command that is not allowed: add `git -C <dir> <read-only sub>` per task dir."""
+    s = json.loads(json.dumps(AGY_READ_ONLY_SETTINGS))
+    s["permissions"]["allow"] += [f"command(git -C {d} {sub})" for d in dirs for sub in AGY_GIT_C_READ]
+    return s
+
+
 DEFAULTS = {
     "profiles": {
         "claude": {"cli": "claude", "family": "anthropic", "args": []},
@@ -67,7 +78,8 @@ DEFAULTS = {
     "cooldown_minutes": 60,           # real quota exhaustion
     "transient_cooldown_minutes": 5,  # overloaded / 429 / rate limit: usually gone in minutes
     "quota_patterns": [
-        r"usage limit", r"quota", r"resource[_ ]exhausted", r"hit your (usage )?limit", r"limit (has been )?reached",
+        r"usage limit", r"quota", r"resource[_ ]exhausted", r"hit your [\w -]{0,20}limit", r"limit (has been )?reached",
+        r"\b(5-hour|hourly|daily|weekly|monthly) limit\b",
         r"insufficient_quota", r"credit balance", r"exceeded your",
     ],
     "transient_patterns": [r"rate.?limit", r"\b429\b", r"too many requests", r"overloaded", r"temporarily unavailable",
@@ -192,7 +204,7 @@ def model_cmd(name: str, prompt_file: Path, out_file: Path, task_dir: Path, repo
         short = (f"Read the file {prompt_file} and follow its instructions exactly. "
                  "Answer with the requested document only.")
         argv = ["agy", "-p", short, "--mode", "plan", "--output-format", "text",
-                "--settings", json.dumps(AGY_READ_ONLY_SETTINGS), *extra]
+                "--settings", json.dumps(agy_settings(dirs)), *extra]
         for d in dirs:
             argv += ["--add-dir", d]
         return argv, None, cwd
@@ -220,6 +232,25 @@ def quota_kind(error_text: str) -> str | None:
     if any(re.search(pat, tail, re.I) for pat in st.get("transient_patterns", DEFAULTS["transient_patterns"])):
         return "transient"
     return None
+
+
+def reset_minutes(text: str, now: _dt.datetime | None = None) -> int | None:
+    """Minutes until a limit resets, from messages like "resets 8pm", "resets 8:30 PM", "resets at 20:00"."""
+    m = re.search(r"resets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b", text[-4000:], re.I)
+    if not m:
+        return None
+    h, mi, ap = int(m.group(1)), int(m.group(2) or 0), (m.group(3) or "").lower()
+    if ap == "pm" and h < 12:
+        h += 12
+    if ap == "am" and h == 12:
+        h = 0
+    if h > 23 or mi > 59:
+        return None
+    now = now or _dt.datetime.now()
+    at = now.replace(hour=h, minute=mi, second=0, microsecond=0)
+    if at <= now:
+        at += _dt.timedelta(days=1)
+    return max(5, min(24 * 60, int((at - now).total_seconds() // 60) + 1))
 
 
 def looks_like_quota(text: str) -> bool:
@@ -252,8 +283,15 @@ def invoke(name: str, prompt: str, task: hq.Task, tag: str, timeout_s: int) -> s
         return text
 
     argv, stdin_text, cwd = model_cmd(name, prompt_file, out_file, task.dir, task.repo_paths())
-    print(f">>> {name} ({tag}) ... ", end="", flush=True, file=sys.stderr)
+    print(f">>> {name} ({tag}, up to {timeout_s // 60} min) ... ", end="", flush=True, file=sys.stderr)
     started = time.time()
+    done = threading.Event()
+
+    def heartbeat() -> None:  # long reads of several repos look like a hang without it
+        while not done.wait(60):
+            print(f"{int(time.time() - started) // 60}m ", end="", flush=True, file=sys.stderr)
+    if call_model is _REAL_CALL_MODEL:
+        threading.Thread(target=heartbeat, daemon=True).start()
     try:
         rc, text, raw = call_model(name, argv, stdin_text, cwd, timeout_s, out_file)
     except subprocess.TimeoutExpired:
@@ -262,6 +300,8 @@ def invoke(name: str, prompt: str, task: hq.Task, tag: str, timeout_s: int) -> s
     except OSError as e:
         record(task.id, tag, name, "error", int(time.time() - started), f"cannot start: {e}")
         raise ModelError(f"{name} could not start: {e}")
+    finally:
+        done.set()
     secs = int(time.time() - started)
     hq.write(log_file, f"$ {' '.join(shlex.quote(a) for a in argv)}\nexit={rc} elapsed={secs}s\n\n{raw}")
     hq.write(out_file, text)
@@ -271,11 +311,17 @@ def invoke(name: str, prompt: str, task: hq.Task, tag: str, timeout_s: int) -> s
         if kind:
             st = settings()
             minutes = st["cooldown_minutes"] if kind == "quota" else st.get("transient_cooldown_minutes", 5)
+            minutes = reset_minutes(raw) or minutes  # the CLI says when it resets: wait exactly that long
             record(task.id, tag, name, "quota" if kind == "quota" else "rate-limited", secs)
             raise QuotaError(f"{name} is {'out of quota' if kind == 'quota' else 'rate limited / overloaded'} "
                              f"({tag}); cooling down {minutes} min. See {log_file}", minutes)
-        record(task.id, tag, name, "error", secs, f"exit {rc}")
-        raise ModelError(f"{name} failed for {tag} (exit {rc}). See {log_file}")
+        why = f"exit {rc}"
+        if "auto-denied" in raw or "cannot prompt" in raw:
+            why = "it tried a shell command outside its read-only allow list (headless runs cannot ask)"
+        elif rc == 0:
+            why = "empty answer"
+        record(task.id, tag, name, "error", secs, why)
+        raise ModelError(f"{name} failed for {tag}: {why}. See {log_file}")
     record(task.id, tag, name, "ok", secs)
     return text
 
@@ -307,11 +353,13 @@ def run_role(role: str, prompt: str, task: hq.Task, tag: str, timeout_s: int, *,
         except QuotaError as e:
             set_cooldown(name, str(e), e.minutes)
             notes.append(f"{name}: out of quota -> cooled down")
-            print(f"    {name} is out of quota; trying the next model for {role}.", file=sys.stderr)
+            print(f"    {name} is out of quota (cooling down {e.minutes} min); trying the next model for {role}.",
+                  file=sys.stderr)
             continue
         except ModelError as e:
             notes.append(f"{name}: {e}")
-            print(f"    {name} failed; trying the next model for {role}.", file=sys.stderr)
+            print(f"    {name} failed ({str(e).split(': ', 1)[-1].split('. See ')[0]}); trying the next model for "
+                  f"{role}.", file=sys.stderr)
             continue
         if same:
             notes.append(f"{name}: same family as the work it checks (weaker independence)")

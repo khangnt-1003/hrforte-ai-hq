@@ -749,6 +749,21 @@ class VerifyPlanning(FakeWorld):
         m = council.merge_findings(old, [dict(base, severity="CRITICAL", reporters=["codex"])], 2, {"r": "v2"})
         self.assertEqual((m[0]["code"], m[0]["raised_round"], m[0]["id"]), ("v2", 2, "R1-1"))
 
+    def test_ctrl_c_is_a_clean_stop(self):
+        self.start("CU-91")
+        saved = models.call_model
+
+        def interrupted(*a, **k):
+            raise KeyboardInterrupt
+        models.call_model = interrupted
+        try:
+            rc, out = run("research", "-t", "CU-91")
+        finally:
+            models.call_model = saved
+        self.assertEqual(rc, 130)
+        self.assertIn("run the same command again", out)
+        self.assertFalse((hq.Task("CU-91").dir / ".lock").exists())
+
     def test_editing_the_brief_after_plan_approval_makes_it_stale(self):
         self.to_implemented("CU-24")
         t = hq.Task("CU-24")

@@ -91,6 +91,41 @@ class QuotaFallback(FakeWorld):
         self.assertEqual(models.quota_kind("Error: 529 overloaded_error"), "transient")
         self.assertEqual(models.quota_kind("You've hit your usage limit"), "quota")
         self.assertIsNone(models.quota_kind("exit 1: segmentation fault"))
+
+    def test_plan_limits_are_quota_and_cool_down_until_the_reset(self):
+        import datetime as dt
+        msg = "You've hit your 5-hour limit · resets 8pm (Asia/Saigon)"
+        self.assertEqual(models.quota_kind(msg), "quota")
+        self.assertEqual(models.quota_kind("Weekly limit reached"), "quota")
+        at = dt.datetime(2026, 12, 16, 19, 50)
+        self.assertEqual(models.reset_minutes(msg, at), 11)
+        self.assertEqual(models.reset_minutes("resets 8:30 AM", at), 761)
+        self.assertEqual(models.reset_minutes("resets at 20:00", at), 11)
+        self.assertIsNone(models.reset_minutes("no reset info", at))
+        self.quota.discard("claude")
+        saved = models.call_model
+
+        def limited(model, argv, stdin_text, cwd, timeout_s, out_file):
+            if model == "claude":
+                return 1, msg, f"--- stdout ---\n{msg}\n--- stderr ---\n"
+            return saved(model, argv, stdin_text, cwd, timeout_s, out_file)
+        models.call_model = limited
+        try:
+            self.start("CU-90")
+            used, _, notes = models.run_role("architect", "p", hq.Task("CU-90"), "t", 60)
+        finally:
+            models.call_model = saved
+        self.assertNotEqual(used, "claude")
+        self.assertIn("claude", models.cooldowns())
+
+    def test_agy_may_run_read_only_git_dash_c_on_task_repos_only(self):
+        (self.ws / "p.md").write_text("x")
+        argv, _, _ = models.model_cmd("agy", self.ws / "p.md", self.ws / "o.md", self.ws / "task", [self.repo])
+        allow = json.loads(argv[argv.index("--settings") + 1])["permissions"]["allow"]
+        self.assertIn(f"command(git -C {self.repo} status)", allow)
+        self.assertFalse([a for a in allow if "-C" in a and any(w in a for w in ("push", "commit", "branch", "checkout"))])
+        deny = json.loads(argv[argv.index("--settings") + 1])["permissions"]["deny"]
+        self.assertIn("command(git push)", deny)
         self.start(lane="S")
         saved = models.call_model
         models.call_model = lambda *a, **k: (1, "", "HTTP 429 Too Many Requests")

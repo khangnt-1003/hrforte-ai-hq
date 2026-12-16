@@ -164,8 +164,9 @@ def access_block(task: hq.Task) -> str:
         "Cite `file:line` for every claim. If a repo ships a native skill for the topic (e.g. project-context, "
         "hrf-review, cross-db-typeorm-migration), read its SKILL.md and apply it.",
         "Prefer your built-in file search / read tools. Shell access is read-only and limited to git read "
-        "commands, rg/grep/find/ls and simple text filters (head, tail, sort, cut, sed -n, wc); other commands, and any "
-        "output redirection such as `2>/dev/null` or `> file`, are refused.",
+        "commands (`git log`, `git -C <repo path> status`, ...), rg/grep/find/ls and simple text filters (head, tail, "
+        "sort, cut, sed -n, wc); other commands, `cd`, and any output redirection such as `2>/dev/null` or `> file`, "
+        "are refused and end your run with no answer.",
         "Hard limits: never open .env / .env.* / *.pem / key files; never edit files, commit, push, merge, "
         "run migrations or call external services.",
     ]
@@ -1689,6 +1690,10 @@ def main(argv: list[str] | None = None) -> int:
     except ERRORS as e:
         print(f"ERROR: {e}", file=sys.stderr)
         return 2
+    except KeyboardInterrupt:
+        print(f"\nInterrupted (Ctrl-C): `council {a.cmd}` stopped and the running model was killed. Nothing from "
+              "the unfinished step was saved; run the same command again to retry.", file=sys.stderr)
+        return 130
 
 
 if __name__ == "__main__":
