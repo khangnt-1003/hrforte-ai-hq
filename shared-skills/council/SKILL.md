@@ -49,12 +49,14 @@ it reads the state and prints the one next step, so you never guess the stage.
 5. `council verify` (non-mutating checks from `config/repos.json`, results appended to `04-impl-log.md`)
    plus browser QA for `hrforte-web-app` UI changes. NO-TESTS / NOT-RUN rows mean nothing proved the change:
    Gate #2 stays closed for sensitive changes (migration, auth, payroll...) until a test runs or you record
-   manual evidence under "Manual Evidence" in `04-impl-log.md`; UI changes need the Browser QA line filled.
+   `- <what> (<repo>): PASS | <how> | <result>` under "Manual Evidence" in `04-impl-log.md` (TODO, pending,
+   FAIL do not count); UI changes need a `- Browser QA: PASS | ...` line. A real verify that fails after
+   Gate #2 withdraws the approval.
 6. `council review --author <claude|codex|agy>` -> `05-review.md` + `findings.json`. Fix every CRITICAL,
    `council triage --id R1-2 --status fixed`, verify and review again (a CRITICAL marked fixed on unchanged
    code keeps Gate #2 closed; dismissing a CRITICAL needs `--note` with evidence). Round 2+ reviewers see the
    earlier findings, so triaged ones are not re-reported. Reviewers also report each acceptance criterion
-   (`ac_coverage`); one reported "missing" blocks Gate #2. Wrong lane or a repo was missing:
+   (`ac_coverage`); a review that skips an AC of the brief does not count, and one "missing" blocks Gate #2. Wrong lane or a repo was missing:
    `council update -t <ID> --lane L --add-repo <repo> --branch <repo>=<branch>` (raising the lane revokes the
    gates and asks for the bigger lane's research, debate and reviewers again). `council next` uses the same
    checks as `approve --gate release`, so trust what it says.

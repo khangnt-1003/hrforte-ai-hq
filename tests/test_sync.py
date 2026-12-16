@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import unittest
+from unittest import mock
 from contextlib import redirect_stdout
 
 from helpers import TempWorkspace, make_repo, sh
@@ -65,6 +66,30 @@ class SyncSkills(unittest.TestCase):
         self.assertIn("edited in this checkout", out)
         self.assertNotEqual(skill.read_text(), "local tweak\n")
         self.assertEqual([p.name for p in skill.parent.parent.iterdir() if ".ai-hq-" in p.name and p.is_dir()], [])
+
+    def test_failed_swap_rolls_back_and_an_interrupted_sync_recovers(self):
+        self.sync()
+        skill = self.repo / ".agents/skills/blast-radius"
+        skill.joinpath("SKILL.md").write_text("old version\n")
+        real = sync_skills.os.replace
+        calls = []
+
+        def flaky(a, b):
+            calls.append((a, b))
+            if len(calls) == 2:  # the new copy -> dest rename fails (e.g. a file locked on Windows)
+                raise OSError("locked")
+            return real(a, b)
+
+        with mock.patch.object(sync_skills.os, "replace", flaky):
+            with self.assertRaises(OSError):
+                sync_skills.replace_dir(hq.HQ_ROOT / "shared-skills" / "blast-radius", skill)
+        self.assertEqual(skill.joinpath("SKILL.md").read_text(), "old version\n")  # rolled back
+        # A sync killed between the two renames leaves only the backup: the next run restores it first.
+        backup = skill.with_name(".blast-radius.ai-hq-old")
+        real(skill, backup)
+        sync_skills.recover(skill)
+        self.assertEqual(skill.joinpath("SKILL.md").read_text(), "old version\n")
+        self.assertFalse(backup.exists())
 
     def test_first_run_never_deletes_unknown_local_folder(self):
         mine = self.repo / ".agents/skills/blast-radius"

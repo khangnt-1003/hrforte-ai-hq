@@ -99,16 +99,37 @@ def tree_hash(path: Path) -> str:
 
 def replace_dir(src: Path, dest: Path) -> None:
     """Copy src over dest without ever leaving a half-written or missing skill: copy beside it, then swap."""
-    tmp, old = dest.with_name(f".{dest.name}.ai-hq-new"), dest.with_name(f".{dest.name}.ai-hq-old")
-    for leftover in (tmp, old):
-        if leftover.exists():
-            shutil.rmtree(leftover)
+    tmp, old = backup_paths(dest)
+    recover(dest)
+    if tmp.exists():
+        shutil.rmtree(tmp)
     shutil.copytree(src, tmp, symlinks=True)
+    if not (tmp / "SKILL.md").is_file():
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise SyncError(f"copy of {src.name} is incomplete: kept the installed version")
     if dest.exists():
         os.replace(dest, old)
-    os.replace(tmp, dest)
+    try:
+        os.replace(tmp, dest)
+    except OSError:
+        if old.exists() and not dest.exists():
+            os.replace(old, dest)  # roll back: the previous version stays installed
+        raise
+    shutil.rmtree(old, ignore_errors=True)
+
+
+def backup_paths(dest: Path) -> tuple[Path, Path]:
+    return dest.with_name(f".{dest.name}.ai-hq-new"), dest.with_name(f".{dest.name}.ai-hq-old")
+
+
+def recover(dest: Path) -> None:
+    """An earlier sync died between the two renames: put the previous version back before anything else."""
+    _, old = backup_paths(dest)
     if old.exists():
-        shutil.rmtree(old, ignore_errors=True)
+        if dest.exists():
+            shutil.rmtree(old, ignore_errors=True)
+        else:
+            os.replace(old, dest)
 
 
 def install_skills(checkout: Path, rel_dir: str, sources: dict[str, Path], warn) -> list[str]:
@@ -137,6 +158,8 @@ def install_skills(checkout: Path, rel_dir: str, sources: dict[str, Path], warn)
             warn(f"{rel} already exists and was not installed by _ai-hq: left untouched.")
             continue
         want = tree_hash(src)
+        if not DRY:
+            recover(dest)
         if dest.exists():
             have = tree_hash(dest)
             if have == want:

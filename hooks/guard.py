@@ -618,10 +618,32 @@ def check_segment(tokens: list[str], cwd: Path, c: dict, branches: dict, depth: 
     return None
 
 
+REDIRECT = re.compile(r"(\d*|&)>>?(.*)")
+
+
+def quiet_redirects(tokens: list[str]) -> bool:
+    """No output redirection except to /dev/null or between descriptors, and no command substitution.
+    `echo x >> ~/.zshrc` or `git commit -m x > file` writes a file: never part of an auto-allowed line."""
+    for i, tok in enumerate(tokens):
+        if "`" in tok or "$(" in tok or "<(" in tok or ">(" in tok:
+            return False
+        if ">" in tok:
+            m = REDIRECT.fullmatch(tok)
+            if not m:
+                return False
+            target = m.group(2) or (tokens[i + 1] if i + 1 < len(tokens) else "")
+            # "" = `2>&1` (split on '&' into "2>" + "1"); "&2" = `>&2`
+            if target not in ("", "/dev/null") and not re.fullmatch(r"&\d", target):
+                return False
+    return True
+
+
 def benign(tokens: list[str], cwd: Path) -> bool:
     """A segment that changes nothing important, so it may share a line with an auto-allowed command."""
+    if not quiet_redirects(tokens):
+        return False
     tokens = unwrap(tokens)
-    if not tokens:
+    if not tokens or all(t.isdigit() for t in tokens):  # "1" left over from splitting `2>&1` on '&'
         return True
     prog = os.path.basename(tokens[0])
     if prog in BENIGN_PROGS:
@@ -654,7 +676,7 @@ def decide_line(command: str, cwd: Path, c: dict, branches: dict, depth: int = 0
             seg_cwd = (seg_cwd / os.path.expanduser(target)).resolve()
             continue
         r = check_segment(seg, seg_cwd, c, branches, depth)
-        if r is None and not benign(seg, seg_cwd):
+        if (r is None and not benign(seg, seg_cwd)) or (r and r[0] == "allow" and not quiet_redirects(seg)):
             unknown = True
         if r and (best is None or RANK[r[0]] > RANK[best[0]]):
             best = r

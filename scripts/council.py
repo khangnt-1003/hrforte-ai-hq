@@ -50,6 +50,15 @@ SEVERITIES = hq.SEVERITIES
 LANE_RANK = {"S": 0, "M": 1, "H": 1, "L": 2}
 
 
+def plan_hash(t: hq.Task) -> str:
+    """What a review was made against: the brief + the plan. Editing either makes the review stale."""
+    return hq.sha256_text(hq.read(t.path("00-brief.md")) + "\0" + hq.read(t.path("03-plan.md")))
+
+
+def review_is_stale(t: hq.Task, rv: dict) -> bool:
+    return bool(rv.get("plan")) and rv["plan"] != plan_hash(t)
+
+
 def required_reviewers(t: hq.Task) -> int:
     """What the task's CURRENT lane needs (a lane upgrade must not reuse a smaller review)."""
     rv = t.meta.get("review") or {}
@@ -81,21 +90,52 @@ def installed_skills(repo: Path) -> dict[str, str]:
     return out
 
 
-WORD = re.compile(r"[a-z][a-z0-9-]{3,}")
+WORD = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*")
 STOP = {"when", "with", "this", "that", "from", "into", "use", "used", "using", "before", "after", "change", "changes",
-        "code", "file", "files", "repo", "task", "should", "must", "never", "only", "each", "every", "also", "their"}
+        "code", "file", "files", "repo", "task", "should", "must", "never", "only", "each", "every", "also", "their",
+        "fix", "bug", "add", "the", "and", "for", "not", "you", "are", "all", "any", "new", "get", "set", "its"}
+# Short domain terms that are meaningful despite their length (other words need 4+ letters).
+ACRONYMS = {"gps", "utc", "ot", "hr", "cpf", "epf", "api", "jwt", "sso", "pdf", "sql", "ui", "ux", "qa", "tz", "pg",
+            "ef", "dto", "orm", "csv", "otp", "sla", "kpi", "pto", "iam", "acl", "id", "dst", "cron", "sqs", "sns", "s3"}
+# Vietnamese requests -> the English words skills are described with.
+VI_ALIASES = {
+    "chấm công": "attendance clock time-tracking timesheet", "tăng ca": "overtime ot", "nghỉ phép": "leave",
+    "ngày phép": "leave balance", "số dư phép": "leave balance", "bảng lương": "payroll payslip",
+    "phiếu lương": "payslip payroll", "tính lương": "payroll", "lương": "payroll salary", "làm tròn": "rounding precision",
+    "phân quyền": "rbac authorization permission ownership", "quyền": "permission rbac", "ca qua đêm": "overnight shift",
+    "ca làm": "shift schedule", "lịch làm": "schedule shift", "đồng bộ": "sync consistency", "định vị": "gps location",
+    "vị trí": "gps location", "múi giờ": "timezone utc", "phê duyệt": "approval workflow", "duyệt": "approval",
+    "thông báo": "notification", "hàng đợi": "queue", "báo cáo": "report", "thuế": "tax statutory",
+    "bảo hiểm": "insurance statutory", "đăng nhập": "login auth", "giao diện": "ui frontend", "kiểm thử": "test",
+    "tái cấu trúc": "refactor", "hợp đồng api": "api contract", "nhân viên": "employee",
+}
+
+
+def route_words(text: str) -> set[str]:
+    low = text.lower()
+    low += " " + " ".join(v for k, v in VI_ALIASES.items() if k in low)
+    out = set()
+    for w in WORD.findall(low):
+        for part in {w, *w.split("-")}:
+            if part not in STOP and (len(part) >= 4 or part in ACRONYMS):
+                out.add(part)
+    return out
 
 
 def route_skills(skills: dict[str, str], text: str, limit: int = 6) -> list[str]:
-    """Skill router: the skills whose name/description share the most words with the task text."""
-    words = set(WORD.findall(text.lower())) - STOP
+    """Skill router: the skills whose name/description share the most words with the task text
+    (domain acronyms like GPS/UTC/OT and Vietnamese terms like "chấm công" included)."""
+    words = route_words(text)
     scored = []
     for name, desc in skills.items():
-        vocab = set(WORD.findall(f"{name.replace('-', ' ')} {name} {desc}".lower())) - STOP
-        score = len(words & vocab) + 3 * sum(part in words for part in name.split("-") if len(part) > 3)
+        vocab = route_words(f"{name} {desc}")
+        score = len(words & vocab) + 3 * sum(part in words for part in name.split("-"))
         if score:
             scored.append((-score, name))
-    return [n for _, n in sorted(scored)[:limit]]
+    if not scored:
+        return []
+    floor = max(2, -min(scored)[0] * 0.4)  # drop one-common-word matches that trail a clear winner
+    return [n for sc, n in sorted(scored) if -sc >= floor][:limit]
 
 
 def access_block(task: hq.Task) -> str:
@@ -537,6 +577,8 @@ def review_prompt(t: hq.Task, author: str, reviewer: str, patches: dict[str, tup
     parts.append(section("CHANGES UNDER REVIEW (fork point -> working tree, uncommitted included; "
                          "secret files are withheld)", "\n".join(diff_lines)))
     parts.append("\n\n" + access_block(t))
+    acs = acceptance_criteria(t)
+    ac_list = f" ({', '.join(acs)})" if acs else ""
     parts.append(f"""
 
 === YOUR ASSIGNMENT: INDEPENDENT ADVERSARIAL REVIEW ===
@@ -545,8 +587,9 @@ surrounding code to check callers and consumers. If a repo ships `hrf-review`, a
 Check: plan completeness, tenant isolation/RBAC/IDOR, PG + MSSQL, migrations down(), concurrency/idempotency,
 UTC/payroll math, cross-repo contracts, error handling, tests that really cover the change, diff hygiene.
 Report only real defects with a concrete failure scenario. If something is solid, say what you checked.
-For EVERY acceptance criterion in 00-brief.md, say whether the change implements it AND a test or recorded evidence
-proves it (ac_coverage). "missing" blocks the release gate, so use it only when it is really not done.
+For EVERY acceptance criterion in 00-brief.md{ac_list}, say whether the change implements it AND a test or recorded
+evidence proves it (ac_coverage, status covered|partial|missing). A review without one entry per AC does not count.
+"missing" blocks the release gate, so use it only when it is really not done.
 
 Write a short Markdown review, then END with exactly one fenced JSON block:
 ```json
@@ -559,9 +602,30 @@ Write a short Markdown review, then END with exactly one fenced JSON block:
     return "".join(parts)
 
 
+AC_LINE = re.compile(r"^[ \t]*[-*][ \t]*(?:\[[ xX]\][ \t]*)?\**(AC[- ]?\d+)\**[ \t]*[:.)-][ \t]*(\S.*)$", re.M | re.I)
+AC_STATUSES = ("covered", "partial", "missing")
+
+
+def ac_key(ac) -> str:
+    return re.sub(r"[-\s]", "", str(ac)).upper()
+
+
+def acceptance_criteria(t: hq.Task) -> list[str]:
+    """Filled AC ids of 00-brief.md ("- [ ] AC1: ..." with text after the colon), in order."""
+    return list(dict.fromkeys(ac_key(m.group(1)) for m in AC_LINE.finditer(hq.read(t.path("00-brief.md")))
+                              if m.group(2).strip() not in ("", "_", "...")))
+
+
 def valid_review(data: dict | None) -> bool:
     return isinstance(data, dict) and data.get("verdict") in ("APPROVED", "CHANGES_REQUESTED") \
         and isinstance(data.get("findings", []), list)
+
+
+def coverage_gaps(data: dict, acs: list[str]) -> list[str]:
+    """ACs of the brief the reviewer did not report with a valid status (empty = complete)."""
+    seen = {ac_key(x.get("ac")): str(x.get("status", "")).lower() for x in data.get("ac_coverage") or []
+            if isinstance(x, dict)}
+    return [ac for ac in acs if seen.get(ac) not in AC_STATUSES]
 
 
 def same_finding(g: dict, f: dict) -> bool:
@@ -646,16 +710,21 @@ def cmd_review(a) -> None:
         raise CouncilError(f"{t.path('findings.json')} is corrupt: fix or restore it before a new review round.")
     new, verdicts, parsed = [], {}, 0
     coverage: dict[str, list] = {}
+    acs = acceptance_criteria(t)
     for r, text in results.items():
         data = hq.last_json_block(text)
         if not valid_review(data):
             verdicts[r] = "UNPARSED (read the raw review)" if not DRY_RUN else "DRY_RUN"
             continue
+        gaps = coverage_gaps(data, acs)
+        if gaps and not DRY_RUN:
+            verdicts[r] = f"INCOMPLETE (no valid ac_coverage for {', '.join(gaps)})"
+            continue
         parsed += 1
         verdicts[r] = data["verdict"]
-        acs = [x for x in data.get("ac_coverage", []) if isinstance(x, dict)]
-        if acs:
-            coverage[r] = acs
+        rows = [x for x in data.get("ac_coverage") or [] if isinstance(x, dict)]
+        if rows:
+            coverage[r] = rows
         for f in data.get("findings", []):
             if isinstance(f, dict):
                 f["reporters"] = [r]
@@ -668,7 +737,7 @@ def cmd_review(a) -> None:
     t.meta["review"] = {"round": round_no, "at": hq.now(), "author": author, "reviewers": reviewers,
                         "verdicts": verdicts, "errors": errors, "notes": notes, "code": fingerprints,
                         "required": lane["reviewers"], "parsed": parsed, "simulated": DRY_RUN,
-                        "ac_coverage": coverage}
+                        "ac_coverage": coverage, "plan": plan_hash(t)}
     t.log("review", round=round_no, reviewers=reviewers, verdicts=verdicts, simulated=DRY_RUN)
     t.save()
     report = render_review(t, results)
@@ -979,7 +1048,7 @@ def cmd_verify(a) -> int:
                 print("    errors found: computing the same check on the fork point (cached afterwards)...", flush=True)
                 base_errs = baseline_errors(repo_name, rp, snap.mb, cid, argv, a.timeout)
             status, note = judge(rc, out, rp, changed, baseline, base_errs)
-            if status == "PASS" and re.search(r"No tests found|0 tests? (ran|passed)|Total tests: 0\b", out):
+            if status == "PASS" and re.search(NO_TESTS_RAN, out):
                 status, note = "NO-TESTS", "the check ran but no test matched the changed files"
             results.append({"repo": repo_name, "check": cid, "cmd": shown, "exit": rc, "status": status,
                             "note": note, "sec": dur, "log": str(log)})
@@ -1009,6 +1078,12 @@ def cmd_verify(a) -> int:
                  f"| Repo | Check | Command | Exit | Result | Time | Log |\n|---|---|---|---|---|---|---|\n{rows}\n")
         p = t.path("04-impl-log.md")
         hq.write(p, hq.read(p) + block)
+        real = t.meta.get("verify") or {}
+        if DRY_RUN and real and not real.get("simulated"):
+            print("(dry run: the last real verify result is kept as the evidence)")
+            t.log("verify", ok=ok, simulated=True)
+            t.save()
+            return 0 if ok else 1
         t.meta["verify"] = {"at": hq.now(), "ok": ok, "full": a.full, "code": fps, "simulated": DRY_RUN,
                             "failed": [f"{r['repo']}:{r['check']}" for r in results if r["status"] == "FAIL"],
                             "no_tests": [f"{r['repo']}:{r['check']}" for r in results if r["status"] == "NO-TESTS"],
@@ -1090,20 +1165,33 @@ def confirm(prompt: str, yes: bool) -> str:
     return "tty"
 
 
+# Test runners that ran nothing for the given files (jest --findRelatedTests, dotnet test filters).
+NO_TESTS_RAN = re.compile(r"No tests found|No test is available|(?<![\d.,])\b0 tests? (?:ran|passed)\b|Total tests: 0\b")
+
+
 def manual_evidence(t: hq.Task) -> dict[str, list[str]]:
     """Filled lines of 04-impl-log.md "## Manual Evidence" (template placeholders do not count)."""
     text = hq.read(t.path("04-impl-log.md"))
     m = re.search(r"^## Manual Evidence[^\n]*\n(.*?)(?=^## |\Z)", text, re.S | re.M)
     lines = [x.strip() for x in (m.group(1).splitlines() if m else []) if x.strip().startswith("-")]
-    filled = [x for x in lines if "_(" not in x and len(x.split(":", 1)[-1].strip()) > 3]
-    return {"browser": [x for x in filled if "browser" in x.lower()],
-            "other": [x for x in filled if "browser" not in x.lower()]}
+    # "- Browser QA: PASS | /attendance | Employee | normal, empty, error | console 0 errors". TODO, pending,
+    # FAIL, "not tested" or a bare PASS do not count.
+    filled = [x for x in lines if "_(" not in x and EVIDENCE_PASS.match(x.split(":", 1)[-1].strip())]
+    return {"browser": [x for x in filled if "browser" in x.split(":", 1)[0].lower()],
+            "other": [x for x in filled if "browser" not in x.split(":", 1)[0].lower()]}
+
+
+EVIDENCE_PASS = re.compile(r"(?i)pass\b\W*(?=.*\w.{8,})")
+
+
+def evidence_for(lines: list[str], repo: str, t: hq.Task) -> bool:
+    """Evidence must name its repo when the task has several (evidence for one repo never covers another)."""
+    return bool(lines) if len(t.repos) == 1 else any(repo in x for x in lines)
 
 
 def release_problems(t: hq.Task, current: dict[str, str]) -> list[str]:
     """Everything that should stop Gate #2. Empty list = ready. The ONLY readiness evaluator:
     `council next`, `council status` and `council approve` all use it."""
-    """Everything that should stop Gate #2. Empty list = ready."""
     problems = []
     repos = set(t.repos)
     if t.gate_state("plan") != "APPROVED":
@@ -1129,6 +1217,8 @@ def release_problems(t: hq.Task, current: dict[str, str]) -> list[str]:
             problems.append("last review did not cover all repos")
         elif rv["code"] != current:
             problems.append("code changed after the last review (run `council review` again)")
+        if review_is_stale(t, rv):
+            problems.append("00-brief.md or 03-plan.md changed after the last review (run `council review` again)")
         need = required_reviewers(t)
         if rv.get("parsed", 0) < need:
             problems.append(f"review incomplete: {rv.get('parsed', 0)}/{need} valid reviewer verdicts for lane "
@@ -1141,12 +1231,15 @@ def release_problems(t: hq.Task, current: dict[str, str]) -> list[str]:
         evidence = manual_evidence(t)
         if vf.get("no_checks"):
             problems.append(f"no automated check ran for changed code in: {', '.join(vf['no_checks'])}")
-        if vf.get("no_tests") and vf.get("sensitive") and not evidence.get("other"):
-            problems.append("sensitive change (" + ", ".join(vf["sensitive"][:3]) + ") but no test ran for "
-                            + ", ".join(vf["no_tests"]) + ": add a test, or record manual evidence in 04-impl-log.md")
+        untested = {n.split(":", 1)[0] for n in vf.get("no_tests", [])}
+        for repo in sorted(untested & {x.split("/", 1)[0] for x in vf.get("sensitive", [])}):
+            if not evidence_for(evidence["other"], repo, t):
+                files = [x.split("/", 1)[1] for x in vf["sensitive"] if x.startswith(repo + "/")]
+                problems.append(f"{repo}: sensitive change ({', '.join(files[:3])}) but no test ran for it: add a "
+                                f"test, or record '- <what>: PASS | <how> | <result>' under Manual Evidence")
         for repo in vf.get("ui", []):
-            if not evidence.get("browser"):
-                problems.append(f"{repo}: UI changed but no Browser QA evidence in 04-impl-log.md (Manual Evidence)")
+            if not evidence_for(evidence["browser"], repo, t):
+                problems.append(f"{repo}: UI changed but no '- Browser QA: PASS | ...' line under Manual Evidence")
     crit = t.open_criticals()
     if crit:
         problems.append(f"{len(crit)} open CRITICAL finding(s): {', '.join(str(f.get('id')) for f in crit)}")
@@ -1197,7 +1290,7 @@ def cmd_approve(a) -> None:
         via = confirm("You approve commit, push, deploy and PR for this exact code.", a.yes)
         gates["release"] = {"at": hq.now(), "files": {"05-review.md": hq.sha256_file(t.path("05-review.md"))},
                             "code": current, "accepted_risk": a.accept_risk or "", "problems": problems,
-                            "lane": t.meta.get("lane"),
+                            "lane": t.meta.get("lane"), "verify_at": (t.meta.get("verify") or {}).get("at"),
                             "accepted_criticals": [str(f.get("id")) for f in t.open_criticals()] if a.accept_risk else [],
                             "via": via}
     t.log("approve", gate=a.gate, via=via)
@@ -1238,7 +1331,7 @@ def next_step(t: hq.Task) -> tuple[str, str]:
     if plan_state != "APPROVED":
         if t.is_template("03-plan.md"):
             return "3-plan", f"council debate --task-id {t.id}"
-        why = " (plan edited after approval)" if plan_state == "STALE" else ""
+        why = " (brief or plan edited after approval)" if plan_state == "STALE" else ""
         return "3-plan-gate", f"HUMAN: read 03-plan.md, then `council approve --task-id {t.id} --gate plan`{why}"
     try:
         current = current_fingerprints(t)
@@ -1251,7 +1344,7 @@ def next_step(t: hq.Task) -> tuple[str, str]:
         return "4-reverify", f"Code changed after verify (or not all repos verified): `council verify --task-id {t.id}`"
     if not vf.get("ok"):
         return "4-verify-failed", f"Fix: {', '.join(vf.get('failed', []))}; then `council verify --task-id {t.id}`"
-    if not rv or rv.get("simulated") or rv.get("code") != current:
+    if not rv or rv.get("simulated") or rv.get("code") != current or review_is_stale(t, rv):
         return "5-review", f"council review --task-id {t.id} --author <claude|codex|agy|human>"
     if rv.get("parsed", 0) < required_reviewers(t):
         return "5-review", (f"Review incomplete ({rv.get('parsed', 0)}/{required_reviewers(t)} valid verdicts for lane "
@@ -1392,6 +1485,9 @@ def cmd_update(a) -> None:
                 t.meta["gates"] = {}
                 changes.append("gates revoked")
             t.meta["redo_debate"] = True
+            if t.meta.get("review"):  # made for the smaller lane: keep it in history, ask for a new round
+                t.log("review-superseded", lane=old, round=t.meta["review"].get("round"))
+                t.meta["review_superseded"] = t.meta.pop("review")
             changes.append(f"redo: {'research, ' if LANES[a.lane]['research'] and t.is_template('01-research.md') else ''}"
                            f"debate + plan gate, review with {LANES[a.lane]['reviewers']} reviewer(s)")
     if a.base:

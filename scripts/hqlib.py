@@ -569,6 +569,11 @@ class Task:
         if gate == "release":
             if self.gate_state("plan") != "APPROVED":
                 return "STALE"
+            # A real verify run after the approval that failed withdraws it (a failure accepted at approval,
+            # i.e. the same run, stays accepted).
+            vf = self.meta.get("verify") or {}
+            if vf and not vf.get("simulated") and not vf.get("ok") and vf.get("at") != g.get("verify_at"):
+                return "STALE"
             accepted = set(g.get("accepted_criticals", []))
             if any(str(f.get("id")) not in accepted for f in self.open_criticals()):
                 return "STALE"

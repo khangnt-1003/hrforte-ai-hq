@@ -453,9 +453,7 @@ class VerifyPlanning(FakeWorld):
         self.assertEqual(council.next_step(hq.Task("CU-20"))[0], "3-plan")  # then a new debate at lane L
         self.assertEqual(run("debate", "-t", "CU-20")[0], 0)
         self.assertEqual(run("approve", "-t", "CU-20", "--gate", "plan", "--yes")[0], 0)
-        stage, msg = council.next_step(hq.Task("CU-20"))
-        self.assertEqual(stage, "5-review")
-        self.assertIn("1/2", msg)
+        self.assertEqual(council.next_step(hq.Task("CU-20"))[0], "5-review")  # the lane-S review was superseded
         self.assertEqual(run("approve", "-t", "CU-20", "--gate", "release", "--yes")[0], 2)
 
     def test_next_and_release_gate_always_agree(self):
@@ -499,9 +497,13 @@ class VerifyPlanning(FakeWorld):
         self.assertEqual(stage, "5-fix")
         self.assertIn("sensitive change", msg)
         log = hq.Task("CU-22").path("04-impl-log.md")
-        log.write_text(log.read_text().replace(
-            "- Migration up/down on local PG + MSSQL: _(commands + exit codes)_",
-            "- Migration up/down on local PG + MSSQL: yarn migration:run then revert, both exit 0"))
+        template = "- Migration up/down on local PG + MSSQL: _(PASS | commands | exit codes)_"
+        for weak in ("TODO", "pending", "not tested", "FAIL | revert broke", "PASS"):
+            log.write_text(hq.read(log).replace(template, f"- Migration up/down on local PG + MSSQL: {weak}"))
+            self.assertEqual(council.next_step(hq.Task("CU-22"))[0], "5-fix", weak)
+            log.write_text(hq.read(log).replace(f"- Migration up/down on local PG + MSSQL: {weak}", template))
+        log.write_text(hq.read(log).replace(template,
+            "- Migration up/down on local PG + MSSQL: PASS | yarn migration:run then revert | both exit 0"))
         self.assertEqual(council.next_step(hq.Task("CU-22"))[0], "6-release-gate")
 
     def test_missing_acceptance_criterion_blocks_release(self):
@@ -521,6 +523,99 @@ class VerifyPlanning(FakeWorld):
         stage, msg = council.next_step(hq.Task("CU-23"))
         self.assertEqual(stage, "5-fix")
         self.assertIn("AC2", msg)
+
+    def test_every_lane_upgrade_needs_a_new_review(self):
+        for i, (old, new) in enumerate([("M", "L"), ("S", "M"), ("H", "L")]):
+            tid = f"CU-3{i}"
+            self.reviewed(tid, old, ["codex"] if old == "S" else ["codex", "agy"])
+            self.assertEqual(council.next_step(hq.Task(tid))[0], "6-release-gate")
+            self.assertEqual(run("update", "-t", tid, "--lane", new)[0], 0)
+            t = hq.Task(tid)
+            self.assertNotIn("review", t.meta)
+            self.assertIn("review_superseded", t.meta)
+            if t.is_template("01-research.md"):
+                self.assertEqual(run("research", "-t", tid)[0], 0)
+            self.assertEqual(run("debate", "-t", tid)[0], 0)
+            self.assertEqual(run("approve", "-t", tid, "--gate", "plan", "--yes")[0], 0)
+            self.assertEqual(council.next_step(hq.Task(tid))[0], "5-review", f"{old}->{new}")
+            self.assertEqual(run("approve", "-t", tid, "--gate", "release", "--yes")[0], 2)
+
+    def test_brief_change_after_review_needs_a_new_review(self):
+        self.reviewed("CU-35", "M", ["codex", "agy"])
+        t = hq.Task("CU-35")
+        t.path("00-brief.md").write_text(hq.read(t.path("00-brief.md")) + "\nAlso weekends.\n")
+        self.assertEqual(run("approve", "-t", "CU-35", "--gate", "plan", "--yes")[0], 0)  # plan re-approved
+        self.assertEqual(council.next_step(hq.Task("CU-35"))[0], "5-review")
+
+    def test_failed_verify_after_release_approval_withdraws_it(self):
+        self.reviewed("CU-36", "M", ["codex", "agy"])
+        self.assertEqual(run("approve", "-t", "CU-36", "--gate", "release", "--yes")[0], 0)
+        self.assertEqual(hq.Task("CU-36").gate_state("release"), "APPROVED")
+        self.assertEqual(run("verify", "-t", "CU-36", dry=True)[0], 0)  # a dry run never replaces evidence
+        self.assertEqual(hq.Task("CU-36").gate_state("release"), "APPROVED")
+        self.check_rc = 1
+        self.assertEqual(run("verify", "-t", "CU-36")[0], 1)  # same code, now failing
+        self.assertEqual(hq.Task("CU-36").gate_state("release"), "STALE")  # the guard refuses to ship
+        self.assertEqual(council.next_step(hq.Task("CU-36"))[0], "4-verify-failed")
+        self.check_rc = 0
+        self.assertEqual(run("verify", "-t", "CU-36")[0], 0)
+        self.assertEqual(hq.Task("CU-36").gate_state("release"), "APPROVED")
+
+    def test_reviews_must_cover_every_acceptance_criterion(self):
+        self.start("CU-37")
+        brief = hq.Task("CU-37").path("00-brief.md")
+        brief.write_text(hq.read(brief).replace("- [ ] AC1:", "- [ ] AC1: weekday OT is 1.5x")
+                         .replace("- [ ] AC2:", "- [ ] AC2: overnight shift splits at midnight"))
+        self.assertEqual(council.acceptance_criteria(hq.Task("CU-37")), ["AC1", "AC2"])
+        self.assertEqual(run("research", "-t", "CU-37")[0], 0)
+        self.assertEqual(run("debate", "-t", "CU-37")[0], 0)
+        self.assertEqual(run("approve", "-t", "CU-37", "--gate", "plan", "--yes")[0], 0)
+        (self.repo / "src" / "a.ts").write_text("export const a = 11;\n")
+        self.assertEqual(run("verify", "-t", "CU-37")[0], 0)
+        full = "```json\n" + json.dumps({"verdict": "APPROVED", "findings": [], "ac_coverage": [
+            {"ac": "AC-1", "status": "covered", "evidence": "ot.spec.ts"},
+            {"ac": "ac2", "status": "covered", "evidence": "shift.spec.ts"}]}) + "\n```"
+        self.answers[("review-r1", "codex")] = full
+        self.answers[("review-r1", "agy")] = "```json\n" + json.dumps({"verdict": "APPROVED", "findings": [],
+            "ac_coverage": [{"ac": "AC1", "status": "covered"}, {"ac": "AC2", "status": "probably"}]}) + "\n```"
+        rc, out = run("review", "-t", "CU-37", "--author", "claude")
+        self.assertIn("1/2", out)
+        rv = hq.Task("CU-37").meta["review"]
+        self.assertIn("INCOMPLETE", rv["verdicts"]["agy"])
+        self.assertIn("AC1, AC2", council.review_prompt(hq.Task("CU-37"), "claude", "codex", {}))
+        self.assertEqual(council.next_step(hq.Task("CU-37"))[0], "5-review")
+
+    def test_evidence_and_missing_tests_are_judged_per_repo(self):
+        t = hq.Task("CU-38")
+        t.meta = {"taskId": "CU-38", "repos": ["hr-leave-module", "hrforte-web-app"], "lane": "M"}
+        vf = {"no_tests": ["hrforte-web-app:unit-tests"], "sensitive": ["hr-leave-module/src/migrations/1.ts"],
+              "ui": [], "simulated": False}
+        t.meta["verify"] = vf
+        self.assertFalse([p for p in council.release_problems(t, {}) if "sensitive" in p])  # its tests ran
+        vf["no_tests"].append("hr-leave-module:unit-tests")
+        self.assertTrue([p for p in council.release_problems(t, {}) if "hr-leave-module: sensitive" in p])
+        t.path("04-impl-log.md").parent.mkdir(parents=True, exist_ok=True)
+        t.path("04-impl-log.md").write_text("## Manual Evidence\n- Migration (hrforte-web-app): PASS | ran it | exit 0\n")
+        self.assertTrue([p for p in council.release_problems(t, {}) if "hr-leave-module: sensitive" in p])
+        t.path("04-impl-log.md").write_text("## Manual Evidence\n- Migration (hr-leave-module): PASS | ran it | exit 0\n")
+        self.assertFalse([p for p in council.release_problems(t, {}) if "sensitive" in p])
+
+    def test_no_tests_detection_needs_a_real_zero(self):
+        for out, hit in [("No tests found, exiting with code 0", True), ("0 tests ran", True), ("Total tests: 0", True),
+                         ("No test is available in x.dll", True), ("10 tests passed", False), ("100 tests ran", False),
+                         ("Tests: 10 passed, 10 total", False), ("Total tests: 10", False), ("1.0 tests ran", False)]:
+            self.assertEqual(bool(council.NO_TESTS_RAN.search(out)), hit, out)
+
+    def test_skill_router_understands_acronyms_and_vietnamese(self):
+        skills = {"time-tracking-utc-gps": "UTC storage and GPS check-in rules for attendance.",
+                  "payroll-statutory-math": "Payroll, OT and statutory rounding rules.",
+                  "est-rbac-ownership": "RBAC and ownership checks.", "pdf-reporting": "PDF reports for attendance."}
+        self.assertEqual(council.route_skills(skills, "GPS")[0], "time-tracking-utc-gps")
+        self.assertEqual(council.route_skills(skills, "UTC")[0], "time-tracking-utc-gps")
+        self.assertEqual(council.route_skills(skills, "Sửa lỗi GPS khi chấm công")[0], "time-tracking-utc-gps")
+        self.assertEqual(council.route_skills(skills, "Sửa làm tròn tăng ca trong bảng lương"), ["payroll-statutory-math"])
+        self.assertEqual(council.route_skills(skills, "Phân quyền")[0], "est-rbac-ownership")
+        self.assertEqual(council.route_skills(skills, "fix the bug"), [])
 
     def test_editing_the_brief_after_plan_approval_makes_it_stale(self):
         self.to_implemented("CU-24")

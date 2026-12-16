@@ -32,14 +32,19 @@ Mỗi bước gọi model đều đi qua chuỗi fallback (mục 7): model hết
 `council next --task-id ID` luôn tính stage hiện tại từ file + `meta.json` (không lưu stage riêng nên không bao giờ lệch).
 `next` và `approve --gate release` dùng chung **một** bộ đánh giá (`release_problems`), nên `next` không bao giờ
 dẫn tới Gate #2 khi gate sẽ từ chối. Gate #2 bị chặn khi:
-- số reviewer chưa đủ theo lane **hiện tại**: nâng lane bằng `council update --lane` sẽ thu hồi gate và yêu cầu làm lại
-  research / debate / review theo lane mới;
-- reviewer báo một acceptance criterion là "missing" (`ac_coverage`);
-- thay đổi nhạy cảm (migration, auth, payroll...) mà không có test nào chạy (NO-TESTS / NOT-RUN) và chưa ghi manual
-  evidence trong `04-impl-log.md`;
-- UI web-app đổi mà chưa ghi Browser QA.
+- số reviewer chưa đủ theo lane **hiện tại**. Nâng lane (S→M, S→L, M→L, H→L) bằng `council update --lane` sẽ
+  thu hồi gate, cất review cũ vào `review_superseded`, và yêu cầu làm lại research / debate / review theo lane mới;
+- review cũ hơn `00-brief.md` / `03-plan.md` hiện tại;
+- brief có AC (`- [ ] AC1: ...`) mà reviewer không báo đủ từng AC với status covered|partial|missing: review đó không
+  được tính. Có AC "missing" cũng chặn;
+- trong cùng một repo vừa có thay đổi nhạy cảm (migration, auth, payroll...) vừa không có test nào chạy
+  (NO-TESTS / NOT-RUN), mà chưa có dòng evidence `- <việc> (<repo>): PASS | <cách> | <kết quả>`. TODO / pending /
+  FAIL / "not tested" không được tính;
+- UI web-app đổi mà chưa có dòng `- Browser QA: PASS | ...`.
 
-Gate #1 khoá cả `03-plan.md` lẫn `00-brief.md`: sửa brief sau khi duyệt thì plan thành STALE. Mỗi lệnh ghi lên một
+Gate #1 khoá cả `03-plan.md` lẫn `00-brief.md`: sửa brief sau khi duyệt thì plan thành STALE. Gate #2 thành STALE
+khi một lần verify thật **sau** khi duyệt bị fail, dù code không đổi; guard sẽ không cho ship. Verify `--dry-run`
+không bao giờ thay thế kết quả verify thật. Mỗi lệnh ghi lên một
 task giữ file `tasks/<ID>/.lock`. `meta.json` có số `rev`, nên hai lệnh chạy cùng lúc không thể âm thầm ghi đè lên
 nhau.
 

@@ -159,6 +159,12 @@ class GuardRules(unittest.TestCase):
         self.assertEqual(self.d("git status; git log --oneline -3 | head -3; git commit -m x"), "allow")
         self.assertIsNone(self.d("git checkout -- . && git commit -m x"))  # discarding changes is not harmless
         self.assertEqual(self.d("rm -rf build && git push --force"), "ask")  # ask still wins
+        self.assertIsNone(self.d('echo "x" >> ~/.zshrc && git commit -m fix'))
+        self.assertNotEqual(self.d("echo `id` && git commit -m fix"), "allow")
+        self.assertIsNone(self.d("git log > ~/.zshrc && git commit -m fix"))
+        self.assertIsNone(self.d("git commit -m fix > ~/.zshrc"))
+        self.assertEqual(self.d("git status 2>&1 && git commit -m fix 2>/dev/null"), "allow")
+        self.assertEqual(self.d("git commit -m fix >/dev/null 2>&1 && echo done"), "allow")
 
     def test_more_secret_shapes(self):
         self.assertEqual(self.d("python3 - <<'EOF'\nprint(open('.env').read())\nEOF"), "deny")
