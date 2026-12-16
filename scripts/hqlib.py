@@ -17,6 +17,7 @@ Key ideas a reader needs:
 """
 from __future__ import annotations
 
+import contextlib
 import datetime as _dt
 import fnmatch
 import hashlib
@@ -26,6 +27,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from typing import Iterable
 
@@ -40,6 +42,10 @@ OVERLAYS_DIR = HQ_ROOT / "repo-overlays"
 SECRET_GLOBS = [".env", ".env.*", "*.env", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*", "id_ed25519*", "*.keystore"]
 SECRET_ALLOW = {".env.example", ".env.sample", ".env.template"}
 EMPTY_FINGERPRINT = "empty"
+
+
+class TaskBusy(RuntimeError):
+    """Another council command is changing this task right now, or changed it since we read it."""
 
 
 class GitError(RuntimeError):
@@ -376,6 +382,17 @@ def write(path: Path, text: str) -> None:
 SEVERITIES = ("CRITICAL", "WARNING", "INFO")
 
 
+def _pid_alive(pid: int) -> bool:
+    """POSIX only (on Windows os.kill(pid, 0) would terminate the process)."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 class Task:
     """A council task folder: tasks/<id>/ with meta.json as the only machine state."""
 
@@ -392,6 +409,7 @@ class Task:
                 self.corrupt = True
         if self.meta:
             self._normalize_legacy()
+        self._rev = int(self.meta.get("rev", 0) or 0)
         self._dirs: dict[str, Path] = {}
 
     def _normalize_legacy(self) -> None:
@@ -407,7 +425,47 @@ class Task:
         return self.meta_file.exists()
 
     def save(self) -> None:
+        """Write meta.json, refusing to overwrite a newer version another process saved since we read it."""
+        try:
+            on_disk = int(json.loads(read(self.meta_file) or "{}").get("rev", 0) or 0) if self.meta_file.exists() else 0
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError, AttributeError):
+            on_disk = self._rev
+        if on_disk != self._rev:
+            raise TaskBusy(f"{self.meta_file} was changed by another command while this one ran (revision "
+                           f"{on_disk}, expected {self._rev}): nothing saved. Run the command again.")
+        self._rev += 1
+        self.meta["rev"] = self._rev
         write(self.meta_file, json.dumps(self.meta, indent=2, ensure_ascii=False) + "\n")
+
+    @contextlib.contextmanager
+    def lock(self, command: str, stale_after_s: int = 4 * 3600):
+        """One mutating council command per task at a time (macOS + Windows: an O_EXCL lock file)."""
+        path = self.dir / ".lock"
+        self.dir.mkdir(parents=True, exist_ok=True)
+        for _ in range(2):
+            try:
+                fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                break
+            except FileExistsError:
+                try:
+                    info = json.loads(read(path) or "{}")
+                except json.JSONDecodeError:
+                    info = {}
+                age = time.time() - path.stat().st_mtime if path.exists() else stale_after_s
+                pid = int(info.get("pid", 0) or 0)
+                dead = os.name != "nt" and pid > 0 and not _pid_alive(pid)
+                if age < stale_after_s and not dead:
+                    raise TaskBusy(f"`council {info.get('command', '?')}` (pid {pid}) is already running on task "
+                                   f"{self.id} since {info.get('at', '?')}. Wait for it, or delete {path} if it died.")
+                path.unlink(missing_ok=True)  # stale: the process died without cleaning up
+        else:
+            raise TaskBusy(f"could not lock task {self.id}")
+        with os.fdopen(fd, "w") as f:
+            f.write(json.dumps({"pid": os.getpid(), "command": command, "at": now()}))
+        try:
+            yield
+        finally:
+            path.unlink(missing_ok=True)
 
     def log(self, event: str, **data) -> None:
         self.meta.setdefault("history", []).append({"at": now(), "event": event, **data})

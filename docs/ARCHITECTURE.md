@@ -30,6 +30,18 @@ flowchart TD
 Mỗi bước gọi model đều đi qua chuỗi fallback (mục 7): model hết quota thì model kế tiếp làm thay.
 
 `council next --task-id ID` luôn tính stage hiện tại từ file + `meta.json` (không lưu stage riêng nên không bao giờ lệch).
+`next` và `approve --gate release` dùng chung **một** bộ đánh giá (`release_problems`), nên `next` không bao giờ
+dẫn tới Gate #2 khi gate sẽ từ chối. Gate #2 bị chặn khi:
+- số reviewer chưa đủ theo lane **hiện tại**: nâng lane bằng `council update --lane` sẽ thu hồi gate và yêu cầu làm lại
+  research / debate / review theo lane mới;
+- reviewer báo một acceptance criterion là "missing" (`ac_coverage`);
+- thay đổi nhạy cảm (migration, auth, payroll...) mà không có test nào chạy (NO-TESTS / NOT-RUN) và chưa ghi manual
+  evidence trong `04-impl-log.md`;
+- UI web-app đổi mà chưa ghi Browser QA.
+
+Gate #1 khoá cả `03-plan.md` lẫn `00-brief.md`: sửa brief sau khi duyệt thì plan thành STALE. Mỗi lệnh ghi lên một
+task giữ file `tasks/<ID>/.lock`. `meta.json` có số `rev`, nên hai lệnh chạy cùng lúc không thể âm thầm ghi đè lên
+nhau.
 
 ## 2. Lane: chọn độ nặng theo blast radius
 
@@ -49,7 +61,7 @@ Mỗi bước gọi model đều đi qua chuỗi fallback (mục 7): model hết
 | `scripts/council.py` | CLI chính: `init (--request/--request-file/--clickup) confirm-brief update research debate approve revoke verify review triage blast risk next status stats models doctor metrics close worktree`. |
 | `scripts/models.py` | Gọi model: profile (CLI + tham số + họ model), chuỗi fallback theo vai, nhận diện hết quota -> cooldown -> model kế tiếp, chọn reviewer độc lập, ghi `tasks/_metrics/model-runs.jsonl`. |
 | `scripts/metrics.py` | `council metrics`: đo hiệu quả (task, độ chính xác reviewer, model lỗi/hết quota, skill được dùng ở Claude/Codex/agy, quyết định của guard) + gợi ý. |
-| `scripts/sync_skills.py` | Copy shared skills + overlay vào **mọi checkout và worktree**, ghi `.git/info/exclude`, không bao giờ đè file company đang track, dọn skill đã bỏ (manifest). |
+| `scripts/sync_skills.py` | Copy shared skills + overlay vào **mọi checkout và worktree**, ghi `.git/info/exclude`, không bao giờ đè file company đang track, dọn skill đã bỏ. Manifest lưu hash nội dung: skill không đổi thì bỏ qua, skill bị sửa tay trong checkout thì cảnh báo, và luôn copy sang thư mục tạm rồi mới swap (không bao giờ để skill dở dang). |
 | `scripts/install_guards.py` | Cài hook Claude Code + deny đọc `.env`/`*.env`/key; Codex: cấm commit/push/merge/deploy.sh/PR/gate (`~/.codex/rules/ai-hq.rules`); agy: cấm push nhánh bảo vệ, force push, viết lại lịch sử, merge PR, gate (`permissions.deny`), còn commit/push/deploy thì agy hỏi anh; house rules vào `~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md`. Có `--uninstall`. |
 | `scripts/check_skills.py` | Phát hiện skill lỗi thời: lệnh `yarn/npm` không tồn tại, đường dẫn không còn, description không nói "Use when". |
 | `scripts/bootstrap.py` | Cài máy 1 lệnh: check CLI -> sync -> guards -> check skills -> báo branch từng repo. |
@@ -63,7 +75,7 @@ Mỗi bước gọi model đều đi qua chuỗi fallback (mục 7): model hết
 ## 4. State của một task (`tasks/<ID>/`, git-ignored)
 
 ```
-meta.json            state máy duy nhất: lane, repos, branches, gates{plan,release}, verify, review, history
+meta.json            state máy duy nhất: rev, lane, repos, branches, gates{plan,release}, verify, review, history
 00..07-*.md          tài liệu cho người và model
 prompts/ raw/ logs/  prompt gửi model, câu trả lời gốc, stdout/stderr + exit code từng lần gọi
 review/round-N/      patch từng repo (fork point -> working tree, gồm cả file chưa commit) + report
@@ -117,7 +129,8 @@ Khi `council` gọi model:
 - Codex: `codex exec -s read-only -C <repo đầu tiên>` (sandbox read-only đọc được mọi repo).
 - agy: `agy -p ... --mode plan --add-dir <repo...> --add-dir <task>`.
 
-Prompt nào cũng có khối `CODE ACCESS` liệt kê đường dẫn repo, branch, skill riêng của repo, và cách trace flow
+Prompt nào cũng có khối `CODE ACCESS` liệt kê đường dẫn repo, branch, **mọi** skill đã cài trong checkout (của repo + của
+_ai-hq; tối đa 6 skill liên quan nhất được đánh dấu kèm mô tả, chọn theo từ khoá trong title/brief), và cách trace flow
 (entrypoint -> service -> query/queue -> consumer/repo khác) kèm yêu cầu cite `file:line`.
 Smoke test ngày 2026-12-11: cả 3 CLI đọc đúng `time-tracker-api/package.json`, repo vẫn sạch.
 

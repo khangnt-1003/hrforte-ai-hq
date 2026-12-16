@@ -391,7 +391,10 @@ def ping(name: str, timeout_s: int = 180) -> tuple[str, str]:
         secs = int(time.time() - started)
     if rc == 0 and "PONG" in text.upper():
         return "ok", f"{secs}s"
-    if looks_like_quota(raw + text):
-        set_cooldown(name, "quota at doctor ping")
-        return "quota", raw.strip().splitlines()[-1][:160] if raw.strip() else "quota"
+    kind = quota_kind(raw)
+    if kind:
+        st = settings()
+        set_cooldown(name, f"{kind} at doctor ping",
+                     st["cooldown_minutes"] if kind == "quota" else st.get("transient_cooldown_minutes", 5))
+        return kind, raw.strip().splitlines()[-1][:160] if raw.strip() else kind
     return "error", f"exit {rc}: {(raw.strip().splitlines() or [''])[-1][:160]}"

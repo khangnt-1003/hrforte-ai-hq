@@ -55,4 +55,4 @@ Controller (HRForte.Api2)
 | Multi-model council, impact analysis, review, safety | `council`, `blast-radius`, `tdd-characterization`, `verify-runtime`, `adversarial-review`, `safety-guardrails`, `cross-repo-contract` |
 
 ## House rule
-Ask the user before every `git commit`, `git push`, deploy merge and PR. Deploy is one-way: release branch -> `deployment/*`.
+Shipping follows the autonomy policy (`../_ai-hq/config/repos.json` "autonomy"): commit, push of feature/release branches, PR creation and deploys to `deployment/dev|mia|map-stag` run without asking; report them afterwards. Ask the user when a deploy can change existing behaviour (check with `../_ai-hq/scripts/council.sh risk --path .`), for AI-resolved conflicts, force push, PR merge, migrations and other environments. Deploy is one-way: release branch -> `deployment/*`.

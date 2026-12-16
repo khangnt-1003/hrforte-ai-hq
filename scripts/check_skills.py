@@ -29,6 +29,9 @@ import hqlib as hq  # noqa: E402
 YARN_BUILTINS = {"install", "add", "remove", "run", "why", "info", "upgrade", "workspace", "dlx", "exec"}
 PATHLIKE = re.compile(r"`([A-Za-z0-9_.@/\\-]+)`")
 FILE_EXT = re.compile(r"\.(ts|tsx|js|jsx|mjs|cs|csproj|sln|json|md|yml|yaml|MD)$")
+# Wording of the old "ask before every ship step" rule; the guard now runs routine shipping without asking.
+OLD_SHIP_POLICY = re.compile(r"ask (?:the user|you)\w* (?:first )?before (?:every|each|any) `?git (?:commit|push)"
+                             r"|each (?:command|one) asks (?:you|the user)|will still ask you one by one", re.I)
 MACHINE_PATH = re.compile(r"([A-Za-z]:\\\\?Zigvy|/Users/[A-Za-z]+/|~/Projects/Zigvy)")
 
 
@@ -116,6 +119,9 @@ def check_file(path: Path, repos: list[str], errors: list, warns: list) -> None:
                     warns.append(f"{rel}: description should say when to use it ('Use when ...')")
                 if re.search(r"inspired by|combines .* \+", d, re.I):
                     warns.append(f"{rel}: description spends trigger space on credits; move them to the body")
+    if OLD_SHIP_POLICY.search(text):
+        errors.append(f"{rel}: contradicts the autonomy policy (config/repos.json \"autonomy\"): "
+                      f"{OLD_SHIP_POLICY.search(text).group(0)!r}")
     if MACHINE_PATH.search(text):
         errors.append(f"{rel}: hard-coded machine path {MACHINE_PATH.search(text).group(0)!r}")
 

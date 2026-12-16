@@ -14,6 +14,7 @@ Usage: sync_skills.py [--repos a,b] [--dry-run]
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -78,12 +79,36 @@ def skill_sources(repo_name: str) -> dict[str, Path]:
     return src
 
 
-def read_manifest(path: Path) -> set[str]:
+def read_manifest(path: Path) -> dict[str, str]:
+    """name -> content hash of what we installed ("" = unknown, from the old list-only manifest)."""
     try:
-        names = json.loads(hq.read(path) or "[]")
+        data = json.loads(hq.read(path) or "{}")
     except json.JSONDecodeError:
-        return set()
-    return {n for n in names if isinstance(n, str) and SAFE_NAME.match(n)}
+        return {}
+    items = data.items() if isinstance(data, dict) else ((n, "") for n in data)
+    return {n: (h if isinstance(h, str) else "") for n, h in items if isinstance(n, str) and SAFE_NAME.match(n)}
+
+
+def tree_hash(path: Path) -> str:
+    """Content hash of a skill folder (relative paths + bytes), independent of timestamps."""
+    h = hashlib.sha256()
+    for f in sorted(x for x in path.rglob("*") if x.is_file() and not x.is_symlink()):
+        h.update(f.relative_to(path).as_posix().encode() + b"\0" + f.read_bytes() + b"\0")
+    return h.hexdigest()
+
+
+def replace_dir(src: Path, dest: Path) -> None:
+    """Copy src over dest without ever leaving a half-written or missing skill: copy beside it, then swap."""
+    tmp, old = dest.with_name(f".{dest.name}.ai-hq-new"), dest.with_name(f".{dest.name}.ai-hq-old")
+    for leftover in (tmp, old):
+        if leftover.exists():
+            shutil.rmtree(leftover)
+    shutil.copytree(src, tmp, symlinks=True)
+    if dest.exists():
+        os.replace(dest, old)
+    os.replace(tmp, dest)
+    if old.exists():
+        shutil.rmtree(old, ignore_errors=True)
 
 
 def install_skills(checkout: Path, rel_dir: str, sources: dict[str, Path], warn) -> list[str]:
@@ -98,7 +123,7 @@ def install_skills(checkout: Path, rel_dir: str, sources: dict[str, Path], warn)
     owned_before = read_manifest(target / MANIFEST)
     if not DRY:
         target.mkdir(parents=True, exist_ok=True)
-    installed: list[str] = []
+    installed: dict[str, str] = {}
     for name, src in sources.items():
         rel = f"{rel_dir}/{name}"
         dest = target / name
@@ -111,18 +136,25 @@ def install_skills(checkout: Path, rel_dir: str, sources: dict[str, Path], warn)
         if dest.exists() and name not in owned_before:
             warn(f"{rel} already exists and was not installed by _ai-hq: left untouched.")
             continue
+        want = tree_hash(src)
+        if dest.exists():
+            have = tree_hash(dest)
+            if have == want:
+                installed[name] = want  # unchanged: nothing to write
+                continue
+            if owned_before.get(name) and have != owned_before[name]:
+                warn(f"{rel} was edited in this checkout since the last sync: replaced by the _ai-hq version "
+                     f"(the old copy is gone; make lasting changes in _ai-hq/shared-skills or repo-overlays).")
         if not DRY:
-            if dest.exists():
-                shutil.rmtree(dest)
-            shutil.copytree(src, dest, symlinks=True)
-        installed.append(name)
-    for gone in sorted(owned_before - set(sources)):
+            replace_dir(src, dest)
+        installed[name] = want
+    for gone in sorted(set(owned_before) - set(sources)):
         stale = target / gone
         if stale.is_dir() and not stale.is_symlink() and not hq.tracked(checkout, f"{rel_dir}/{gone}") and not DRY:
             shutil.rmtree(stale)
     if not DRY:
-        hq.write(target / MANIFEST, json.dumps(sorted(installed), indent=2) + "\n")
-    return [f"{rel_dir}/{n}" for n in installed] + [manifest_rel]
+        hq.write(target / MANIFEST, json.dumps(dict(sorted(installed.items())), indent=2) + "\n")
+    return [f"{rel_dir}/{n}" for n in sorted(installed)] + [manifest_rel]
 
 
 def link_or_mirror(checkout: Path, mirror: str, sources: dict[str, Path], warn) -> list[str]:

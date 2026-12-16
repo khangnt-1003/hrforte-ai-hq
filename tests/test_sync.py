@@ -48,10 +48,23 @@ class SyncSkills(unittest.TestCase):
         exclude = (self.repo / ".git" / "info" / "exclude").read_text()
         (self.repo / ".agents/skills/old-skill").mkdir()
         manifest = self.repo / ".agents/skills" / sync_skills.MANIFEST
-        manifest.write_text(manifest.read_text().replace("[", '[\n  "old-skill",', 1))
+        manifest.write_text(manifest.read_text().replace("{", '{\n  "old-skill": "",', 1))
         self.sync()
         self.assertEqual((self.repo / ".git" / "info" / "exclude").read_text(), exclude)
         self.assertFalse((self.repo / ".agents/skills/old-skill").exists())
+
+    def test_unchanged_skills_are_not_rewritten_and_local_edits_are_reported(self):
+        self.sync()
+        skill = self.repo / ".agents/skills/blast-radius/SKILL.md"
+        stamp = skill.stat().st_mtime_ns
+        out = self.sync()
+        self.assertEqual(skill.stat().st_mtime_ns, stamp)  # identical content: not copied again
+        self.assertNotIn("edited in this checkout", out)
+        skill.write_text("local tweak\n")
+        out = self.sync()
+        self.assertIn("edited in this checkout", out)
+        self.assertNotEqual(skill.read_text(), "local tweak\n")
+        self.assertEqual([p.name for p in skill.parent.parent.iterdir() if ".ai-hq-" in p.name and p.is_dir()], [])
 
     def test_first_run_never_deletes_unknown_local_folder(self):
         mine = self.repo / ".agents/skills/blast-radius"

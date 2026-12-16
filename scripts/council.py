@@ -5,7 +5,7 @@ Flow (see docs/ARCHITECTURE.md for the diagram):
 
   init -> [fill 00-brief.md] -> research -> debate -> approve --gate plan (HUMAN)
        -> implement -> verify -> review -> triage/fix -> approve --gate release (HUMAN)
-       -> commit / push / deploy / PR (each one asks the human again) -> retro -> close
+       -> commit / push / deploy / PR (autonomous after Gate #2, see config/repos.json "autonomy") -> retro -> close
 
 Models only ever get READ-ONLY access to the repos here. Nothing in this script commits,
 pushes, merges or deploys. Approving a gate is a human action (the guard hook asks you).
@@ -47,6 +47,13 @@ LANES = {
           "research": False, "steps": ["proposal", "critique"], "synthesis": "architect", "reviewers": 2},
 }
 SEVERITIES = hq.SEVERITIES
+LANE_RANK = {"S": 0, "M": 1, "H": 1, "L": 2}
+
+
+def required_reviewers(t: hq.Task) -> int:
+    """What the task's CURRENT lane needs (a lane upgrade must not reuse a smaller review)."""
+    rv = t.meta.get("review") or {}
+    return max(int(rv.get("required", 1)), LANES.get(t.meta.get("lane", "M"), LANES["M"])["reviewers"])
 DRY_RUN = False
 
 
@@ -54,15 +61,41 @@ class CouncilError(Exception):
     pass
 
 
-ERRORS = (CouncilError, hq.GitError, models.NoModelAvailable, models.ModelError)
+ERRORS = (CouncilError, hq.GitError, hq.TaskBusy, models.NoModelAvailable, models.ModelError)
 
 
 # =========================================================================== prompt building
 
 def native_skills(repo: Path) -> list[str]:
-    """Skills the company repo already ships (git-tracked). Reviewers should reuse their criteria."""
+    """Skills the company repo itself ships (git-tracked)."""
     out = hq.git(repo, "ls-files", ".agents/skills")
     return sorted({line.split("/")[2] for line in out.splitlines() if line.count("/") >= 3})
+
+
+def installed_skills(repo: Path) -> dict[str, str]:
+    """name -> description of every skill in the checkout (the repo's own + synced _ai-hq shared/overlay ones)."""
+    out: dict[str, str] = {}
+    for f in sorted((repo / ".agents" / "skills").glob("*/SKILL.md")):
+        m = re.search(r"^description:\s*(.+)$", hq.read(f), re.M)
+        out[f.parent.name] = (m.group(1).strip().strip('"') if m else "")
+    return out
+
+
+WORD = re.compile(r"[a-z][a-z0-9-]{3,}")
+STOP = {"when", "with", "this", "that", "from", "into", "use", "used", "using", "before", "after", "change", "changes",
+        "code", "file", "files", "repo", "task", "should", "must", "never", "only", "each", "every", "also", "their"}
+
+
+def route_skills(skills: dict[str, str], text: str, limit: int = 6) -> list[str]:
+    """Skill router: the skills whose name/description share the most words with the task text."""
+    words = set(WORD.findall(text.lower())) - STOP
+    scored = []
+    for name, desc in skills.items():
+        vocab = set(WORD.findall(f"{name.replace('-', ' ')} {name} {desc}".lower())) - STOP
+        score = len(words & vocab) + 3 * sum(part in words for part in name.split("-") if len(part) > 3)
+        if score:
+            scored.append((-score, name))
+    return [n for _, n in sorted(scored)[:limit]]
 
 
 def access_block(task: hq.Task) -> str:
@@ -74,9 +107,14 @@ def access_block(task: hq.Task) -> str:
         if not p.is_dir():
             lines.append(f"- {name}: MISSING at {p}")
             continue
-        skills = native_skills(p)
-        hint = f"; repo-native skills: {', '.join(skills[:25])}" if skills else ""
-        lines.append(f"- {name}: {p} (branch {hq.current_branch(p) or '?'}{hint})")
+        skills = installed_skills(p)
+        lines.append(f"- {name}: {p} (branch {hq.current_branch(p) or '?'})")
+        picked = route_skills(skills, f"{task.meta.get('title', '')}\n{hq.read(task.path('00-brief.md'))}")
+        for n in picked:
+            lines.append(f"    - most relevant skill `{n}`: {skills[n][:180]} (read .agents/skills/{n}/SKILL.md)")
+        rest = [n for n in skills if n not in picked]
+        if rest:
+            lines.append(f"    - other skills in this repo: {', '.join(rest)}")
     lines += [
         f"- Task blackboard (read-only for you): {task.dir}",
         "",
@@ -437,6 +475,7 @@ def cmd_debate(a) -> None:
                   f"- **Human Gate #1:** check with `council status`; approve with "
                   f"`council approve --task-id {t.id} --gate plan` (human only)\n") + plan_body
     target = t.safe_write("03-plan.md", plan)
+    t.meta.pop("redo_debate", None)
     t.log("debate", steps=list(outputs), models=who, fallbacks=notes, redesign=redesign, plan_file=target.name,
           simulated=DRY_RUN)
     t.save()
@@ -506,11 +545,14 @@ surrounding code to check callers and consumers. If a repo ships `hrf-review`, a
 Check: plan completeness, tenant isolation/RBAC/IDOR, PG + MSSQL, migrations down(), concurrency/idempotency,
 UTC/payroll math, cross-repo contracts, error handling, tests that really cover the change, diff hygiene.
 Report only real defects with a concrete failure scenario. If something is solid, say what you checked.
+For EVERY acceptance criterion in 00-brief.md, say whether the change implements it AND a test or recorded evidence
+proves it (ac_coverage). "missing" blocks the release gate, so use it only when it is really not done.
 
 Write a short Markdown review, then END with exactly one fenced JSON block:
 ```json
 {{"verdict": "APPROVED or CHANGES_REQUESTED",
   "checked": ["what you verified, short"],
+  "ac_coverage": [{{"ac": "AC1", "status": "covered|partial|missing", "evidence": "file:line / test name"}}],
   "findings": [{{"severity": "CRITICAL|WARNING|INFO", "repo": "<repo>", "file": "<path>", "line": 0,
                 "title": "<one line>", "scenario": "<inputs/state -> wrong result>", "fix": "<minimal fix>"}}]}}
 ```""")
@@ -546,6 +588,7 @@ def merge_findings(existing: list[dict], new: list[dict], round_no: int,
         old = next((g for g in existing if same_finding(g, f)), None)
         if old is not None:
             old["reporters"] = sorted(set(old.get("reporters", [])) | set(f["reporters"]))
+            old["last_round"] = round_no
             if old.get("status") == "fixed":
                 old.update({"status": "open", "round": round_no, "code": (code or {}).get(str(f.get("repo")), ""),
                             "note": (old.get("note", "") + f" | re-reported in round {round_no}: fix not effective").strip(" |")})
@@ -602,6 +645,7 @@ def cmd_review(a) -> None:
     if any(f.get("id") == "findings.json" for f in store_findings):
         raise CouncilError(f"{t.path('findings.json')} is corrupt: fix or restore it before a new review round.")
     new, verdicts, parsed = [], {}, 0
+    coverage: dict[str, list] = {}
     for r, text in results.items():
         data = hq.last_json_block(text)
         if not valid_review(data):
@@ -609,6 +653,9 @@ def cmd_review(a) -> None:
             continue
         parsed += 1
         verdicts[r] = data["verdict"]
+        acs = [x for x in data.get("ac_coverage", []) if isinstance(x, dict)]
+        if acs:
+            coverage[r] = acs
         for f in data.get("findings", []):
             if isinstance(f, dict):
                 f["reporters"] = [r]
@@ -620,7 +667,8 @@ def cmd_review(a) -> None:
 
     t.meta["review"] = {"round": round_no, "at": hq.now(), "author": author, "reviewers": reviewers,
                         "verdicts": verdicts, "errors": errors, "notes": notes, "code": fingerprints,
-                        "required": lane["reviewers"], "parsed": parsed, "simulated": DRY_RUN}
+                        "required": lane["reviewers"], "parsed": parsed, "simulated": DRY_RUN,
+                        "ac_coverage": coverage}
     t.log("review", round=round_no, reviewers=reviewers, verdicts=verdicts, simulated=DRY_RUN)
     t.save()
     report = render_review(t, results)
@@ -643,6 +691,15 @@ def render_review(t: hq.Task, raw: dict[str, str]) -> str:
                  f"- **Verdicts:** {json.dumps(rv['verdicts'])}\n"
                  f"- **Valid reviews:** {rv['parsed']}/{rv['required']}\n"
                  f"- **Patches:** `review/round-{rv['round']}/*.patch`\n")
+    cov = rv.get("ac_coverage") or {}
+    if cov:
+        out += "## Acceptance criteria coverage (this round)\n\n| AC | " + " | ".join(cov) + " |\n|---|" + "---|" * len(cov) + "\n"
+        acs = sorted({str(x.get("ac")) for v in cov.values() for x in v})
+        for ac in acs:
+            cells = [next((f"{x.get('status')}: {x.get('evidence', '')}"[:80] for x in v if str(x.get("ac")) == ac), "-")
+                     for v in cov.values()]
+            out += f"| {ac} | " + " | ".join(cells) + " |\n"
+        out += "\n"
     out += "## Findings ledger (all rounds)\n\n| ID | Sev | Status | Where | Title | By |\n|---|---|---|---|---|---|\n"
     for f in sorted(t.findings(), key=lambda f: (SEVERITIES.index(f.get("severity", "INFO")), f.get("id", ""))):
         where = f"{f.get('repo', '')}/{f.get('file', '')}:{f.get('line', '')}"
@@ -712,6 +769,28 @@ def error_signatures(output: str, root: Path) -> set[str]:
     return sigs
 
 
+def link_dir(target: Path, link: Path) -> None:
+    """Directory symlink; on Windows without symlink rights a junction (no admin needed)."""
+    try:
+        os.symlink(target, link, target_is_directory=True)
+    except OSError:
+        if os.name != "nt":
+            raise
+        p = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True, text=True)
+        if p.returncode != 0:
+            raise OSError(p.stderr or p.stdout)
+
+
+def unlink_dir(link: Path) -> None:
+    try:
+        if link.is_symlink():
+            link.unlink()
+        elif os.name == "nt" and link.exists():
+            os.rmdir(link)  # removes a junction, never its target's contents (fails on a real non-empty dir)
+    except OSError:
+        pass
+
+
 def baseline_errors(repo_name: str, rp: Path, mb: str, cid: str, argv: list[str], timeout_s: int) -> set[str] | None:
     """Errors the same check reports on the fork point itself (a clean export of `mb`, the repo's node_modules
     linked in). Cached per (repo, fork point, check). None if the baseline cannot be computed."""
@@ -733,7 +812,7 @@ def baseline_errors(repo_name: str, rp: Path, mb: str, cid: str, argv: list[str]
         if proc.wait(timeout=600) != 0:
             return None
         if (rp / "node_modules").is_dir():
-            os.symlink(rp / "node_modules", src / "node_modules", target_is_directory=True)
+            link_dir(rp / "node_modules", src / "node_modules")
         rc, out = run_check(argv, src, timeout_s)
         errs = error_signatures(out, src) if rc else set()
         if rc and not errs:
@@ -744,6 +823,7 @@ def baseline_errors(repo_name: str, rp: Path, mb: str, cid: str, argv: list[str]
     except (OSError, subprocess.SubprocessError, tarfile.TarError):
         return None
     finally:
+        unlink_dir(src / "node_modules")  # remove the link itself first: never walk into the real node_modules
         shutil.rmtree(src, ignore_errors=True)
 
 
@@ -847,6 +927,8 @@ def cmd_verify(a) -> int:
     cfg = hq.load_config()
     logdir = (t.dir if t else hq.tasks_root() / "_adhoc") / "verify" / hq.stamp()
     results, fps = [], {}
+    sensitive: list[str] = []
+    ui: list[str] = []
     for repo_name in repos:
         if t:
             rp = task_checkout(t, repo_name)
@@ -876,6 +958,14 @@ def cmd_verify(a) -> int:
             print(f"WARNING: [{repo_name}] no xUnit project covers the changed .cs files: 0 tests ran for them.")
             results.append({"repo": repo_name, "check": "unit-tests", "cmd": "-", "exit": 0, "status": "NO-TESTS",
                             "note": "no test project covers the changed files", "sec": 0, "log": "-"})
+        if not planned:
+            results.append({"repo": repo_name, "check": "-", "cmd": "-", "exit": 0, "status": "NOT-RUN",
+                            "note": "no configured check applies to the changed files", "sec": 0, "log": "-"})
+        pats = hq.autonomy(cfg)["risk"]["paths"] + rcfg.get("risk_paths", [])
+        sensitive += [f"{repo_name}/{f}" for f in snap.files if any(re.search(x, f) for x in pats)]
+        if rcfg.get("browser_qa") and any(re.search(rcfg.get("ui_files", r"^src/.*\.(jsx?|tsx|s?css|less)$"), f)
+                                          for f in snap.files):
+            ui.append(repo_name)
         for cid, argv, baseline in planned:
             shown = " ".join(shlex.quote(x) for x in argv)
             print(f"[{repo_name}] {cid}: {shown[:140]}{'...' if len(shown) > 140 else ''}", flush=True)
@@ -889,6 +979,8 @@ def cmd_verify(a) -> int:
                 print("    errors found: computing the same check on the fork point (cached afterwards)...", flush=True)
                 base_errs = baseline_errors(repo_name, rp, snap.mb, cid, argv, a.timeout)
             status, note = judge(rc, out, rp, changed, baseline, base_errs)
+            if status == "PASS" and re.search(r"No tests found|0 tests? (ran|passed)|Total tests: 0\b", out):
+                status, note = "NO-TESTS", "the check ran but no test matched the changed files"
             results.append({"repo": repo_name, "check": cid, "cmd": shown, "exit": rc, "status": status,
                             "note": note, "sec": dur, "log": str(log)})
             print(f"    -> {status} exit {rc} ({dur}s){' - ' + note if note else ''}"
@@ -902,8 +994,9 @@ def cmd_verify(a) -> int:
             print(f"[{repo_name}] Browser QA still required: {browser}")
 
     ok = all(r["status"] != "FAIL" for r in results)
-    if any(r["status"] == "NO-TESTS" for r in results):
-        print("NOTE: some changed code has no automated tests (see NO-TESTS rows); add a test or show manual evidence.")
+    if any(r["status"] in ("NO-TESTS", "NOT-RUN") for r in results):
+        print("NOTE: some changed code was not tested (NO-TESTS / NOT-RUN rows): add a test, or record manual evidence "
+              "in 04-impl-log.md. Gate #2 requires one of them for sensitive changes.")
     pre = sum(r["status"] == "PRE-EXISTING" for r in results)
     print(f"\nVERIFY {'PASSED' if ok else 'FAILED'}{' (DRY RUN: not evidence)' if DRY_RUN else ''}: "
           f"{sum(r['status'] == 'PASS' for r in results)}/{len(results)} green"
@@ -917,7 +1010,10 @@ def cmd_verify(a) -> int:
         p = t.path("04-impl-log.md")
         hq.write(p, hq.read(p) + block)
         t.meta["verify"] = {"at": hq.now(), "ok": ok, "full": a.full, "code": fps, "simulated": DRY_RUN,
-                            "failed": [f"{r['repo']}:{r['check']}" for r in results if r["status"] == "FAIL"]}
+                            "failed": [f"{r['repo']}:{r['check']}" for r in results if r["status"] == "FAIL"],
+                            "no_tests": [f"{r['repo']}:{r['check']}" for r in results if r["status"] == "NO-TESTS"],
+                            "no_checks": [r["repo"] for r in results if r["status"] == "NOT-RUN"],
+                            "sensitive": sensitive, "ui": ui}
         t.log("verify", ok=ok, simulated=DRY_RUN)
         t.save()
     return 0 if ok else 1
@@ -994,7 +1090,19 @@ def confirm(prompt: str, yes: bool) -> str:
     return "tty"
 
 
+def manual_evidence(t: hq.Task) -> dict[str, list[str]]:
+    """Filled lines of 04-impl-log.md "## Manual Evidence" (template placeholders do not count)."""
+    text = hq.read(t.path("04-impl-log.md"))
+    m = re.search(r"^## Manual Evidence[^\n]*\n(.*?)(?=^## |\Z)", text, re.S | re.M)
+    lines = [x.strip() for x in (m.group(1).splitlines() if m else []) if x.strip().startswith("-")]
+    filled = [x for x in lines if "_(" not in x and len(x.split(":", 1)[-1].strip()) > 3]
+    return {"browser": [x for x in filled if "browser" in x.lower()],
+            "other": [x for x in filled if "browser" not in x.lower()]}
+
+
 def release_problems(t: hq.Task, current: dict[str, str]) -> list[str]:
+    """Everything that should stop Gate #2. Empty list = ready. The ONLY readiness evaluator:
+    `council next`, `council status` and `council approve` all use it."""
     """Everything that should stop Gate #2. Empty list = ready."""
     problems = []
     repos = set(t.repos)
@@ -1021,8 +1129,24 @@ def release_problems(t: hq.Task, current: dict[str, str]) -> list[str]:
             problems.append("last review did not cover all repos")
         elif rv["code"] != current:
             problems.append("code changed after the last review (run `council review` again)")
-        if rv.get("parsed", 0) < rv.get("required", 1):
-            problems.append(f"review incomplete: {rv.get('parsed', 0)}/{rv.get('required', 1)} valid reviewer verdicts")
+        need = required_reviewers(t)
+        if rv.get("parsed", 0) < need:
+            problems.append(f"review incomplete: {rv.get('parsed', 0)}/{need} valid reviewer verdicts for lane "
+                            f"{t.meta.get('lane')} (run `council review` again)")
+        missing = sorted({f"{x.get('ac')} ({r})" for r, v in (rv.get("ac_coverage") or {}).items() for x in v
+                          if str(x.get("status", "")).lower() == "missing"})
+        if missing:
+            problems.append(f"acceptance criteria reported as not done: {', '.join(missing)}")
+    if vf and not vf.get("simulated"):
+        evidence = manual_evidence(t)
+        if vf.get("no_checks"):
+            problems.append(f"no automated check ran for changed code in: {', '.join(vf['no_checks'])}")
+        if vf.get("no_tests") and vf.get("sensitive") and not evidence.get("other"):
+            problems.append("sensitive change (" + ", ".join(vf["sensitive"][:3]) + ") but no test ran for "
+                            + ", ".join(vf["no_tests"]) + ": add a test, or record manual evidence in 04-impl-log.md")
+        for repo in vf.get("ui", []):
+            if not evidence.get("browser"):
+                problems.append(f"{repo}: UI changed but no Browser QA evidence in 04-impl-log.md (Manual Evidence)")
     crit = t.open_criticals()
     if crit:
         problems.append(f"{len(crit)} open CRITICAL finding(s): {', '.join(str(f.get('id')) for f in crit)}")
@@ -1033,7 +1157,8 @@ def release_problems(t: hq.Task, current: dict[str, str]) -> list[str]:
             problems.append(f"{f.get('id')} is marked fixed but {f.get('repo')} has not changed since it was reported")
     if rv:
         silent = [r for r, v in rv.get("verdicts", {}).items() if v == "CHANGES_REQUESTED"
-                  and not any(r in f.get("reporters", []) and f.get("round") == rv.get("round") for f in t.findings())]
+                  and not any(r in f.get("reporters", []) and rv.get("round") in (f.get("round"), f.get("last_round"))
+                              for f in t.findings())]
         if silent:
             problems.append(f"reviewer(s) {', '.join(silent)} asked for changes without a finding: read 05-review.md")
     return problems
@@ -1048,7 +1173,9 @@ def cmd_approve(a) -> None:
             raise CouncilError("03-plan.md is missing, empty or still the template.")
         print(f"Approving PLAN of {t.id}: {plan}")
         via = confirm("You approve this plan for implementation.", a.yes)
-        gates["plan"] = {"at": hq.now(), "files": {"03-plan.md": hq.sha256_file(plan)}, "via": via}
+        gates["plan"] = {"at": hq.now(), "files": {"03-plan.md": hq.sha256_file(plan),
+                                                   "00-brief.md": hq.sha256_file(t.path("00-brief.md"))},
+                         "lane": t.meta.get("lane"), "via": via}
         for r in t.repos:
             try:
                 task_checkout(t, r)  # records the branch if not known yet
@@ -1070,11 +1197,14 @@ def cmd_approve(a) -> None:
         via = confirm("You approve commit, push, deploy and PR for this exact code.", a.yes)
         gates["release"] = {"at": hq.now(), "files": {"05-review.md": hq.sha256_file(t.path("05-review.md"))},
                             "code": current, "accepted_risk": a.accept_risk or "", "problems": problems,
+                            "lane": t.meta.get("lane"),
                             "accepted_criticals": [str(f.get("id")) for f in t.open_criticals()] if a.accept_risk else [],
                             "via": via}
     t.log("approve", gate=a.gate, via=via)
     t.save()
-    print(f"Gate '{a.gate}' APPROVED. Commit/push/deploy commands will still ask you one by one.")
+    print(f"Gate '{a.gate}' APPROVED." + ("" if a.gate == "plan" else
+          " Commit, push, deploy to dev/mia/map-stag and PR may now run without further prompts for exactly this code "
+          "(the guard still asks for AI-resolved conflicts, force push and PR merge)."))
 
 
 def cmd_revoke(a) -> None:
@@ -1102,6 +1232,8 @@ def next_step(t: hq.Task) -> tuple[str, str]:
         return "1-brief-confirm", f"HUMAN: read 00-brief.md (AI draft), edit it, then `council confirm-brief --task-id {t.id}`"
     if lane["research"] and t.is_template("01-research.md"):
         return "2-research", f"council research --task-id {t.id}"
+    if t.meta.get("redo_debate"):
+        return "3-plan", f"Lane raised to {t.meta.get('lane')}: redo the plan with `council debate --task-id {t.id}`"
     plan_state = t.gate_state("plan")
     if plan_state != "APPROVED":
         if t.is_template("03-plan.md"):
@@ -1121,20 +1253,18 @@ def next_step(t: hq.Task) -> tuple[str, str]:
         return "4-verify-failed", f"Fix: {', '.join(vf.get('failed', []))}; then `council verify --task-id {t.id}`"
     if not rv or rv.get("simulated") or rv.get("code") != current:
         return "5-review", f"council review --task-id {t.id} --author <claude|codex|agy|human>"
-    if rv.get("parsed", 0) < rv.get("required", 1):
-        return "5-review", f"Review incomplete ({rv.get('parsed', 0)}/{rv.get('required', 1)} valid verdicts): run it again."
-    crit = t.open_criticals()
-    if crit:
-        return "5-fix", f"Fix CRITICAL {', '.join(str(f.get('id')) for f in crit)}, triage them, verify, review again."
-    unfixed = [str(f.get("id")) for f in t.findings() if f.get("severity") == "CRITICAL" and f.get("status") == "fixed"
-               and f.get("code") and f.get("code") == current.get(str(f.get("repo")))]
-    if unfixed:
-        return "5-fix", f"{', '.join(unfixed)} marked fixed but the code is unchanged: fix, verify, review again."
+    if rv.get("parsed", 0) < required_reviewers(t):
+        return "5-review", (f"Review incomplete ({rv.get('parsed', 0)}/{required_reviewers(t)} valid verdicts for lane "
+                            f"{t.meta.get('lane')}): `council review --task-id {t.id}` again.")
+    problems = release_problems(t, current)  # the same evaluator as `council approve --gate release`
+    if problems:
+        return "5-fix", "Before Gate #2: " + "; ".join(problems)
     rel = t.gate_state("release")
     if rel != "APPROVED":
         why = " (something changed after approval)" if rel == "STALE" else ""
         return "6-release-gate", f"HUMAN: read 05-review.md + 06-release.md, then `council approve --task-id {t.id} --gate release`{why}"
-    return "7-release", "Commit, push, deploy, PR: each command asks you first. Then fill 07-retro.md and `council close`."
+    return "7-release", ("Commit, push, deploy (dev/mia/map-stag) and PR: autonomous for this approved code; report "
+                         "what you shipped. Then fill 07-retro.md and `council close`.")
 
 
 def cmd_next(a) -> None:
@@ -1253,8 +1383,17 @@ def cmd_update(a) -> None:
         t.meta.setdefault("branches", {}).update(parse_branches(a.branch, t.repos))
         changes.append(f"branches {t.meta['branches']}")
     if a.lane and a.lane != t.meta.get("lane"):
-        changes.append(f"lane {t.meta.get('lane')} -> {a.lane}")
+        old = t.meta.get("lane", "M")
+        changes.append(f"lane {old} -> {a.lane}")
         t.meta["lane"] = a.lane
+        if LANE_RANK.get(a.lane, 1) > LANE_RANK.get(old, 1):
+            # More risk than the plan and review were made for: redo them with the bigger lane's ceremony.
+            if t.meta.get("gates"):
+                t.meta["gates"] = {}
+                changes.append("gates revoked")
+            t.meta["redo_debate"] = True
+            changes.append(f"redo: {'research, ' if LANES[a.lane]['research'] and t.is_template('01-research.md') else ''}"
+                           f"debate + plan gate, review with {LANES[a.lane]['reviewers']} reviewer(s)")
     if a.base:
         t.meta["baseBranch"] = a.base
         changes.append(f"base {a.base}")
@@ -1315,6 +1454,9 @@ def cmd_worktree(a) -> None:
 
 
 # =========================================================================== CLI
+
+READ_ONLY_COMMANDS = {"next", "status", "stats", "risk", "models", "doctor", "metrics", "blast"}
+
 
 def main(argv: list[str] | None = None) -> int:
     global DRY_RUN
@@ -1449,6 +1591,10 @@ def main(argv: list[str] | None = None) -> int:
     DRY_RUN = dry_anywhere or os.environ.get("AI_HQ_DRY_RUN") == "1"
     models.DRY_RUN = DRY_RUN
     try:
+        tid = getattr(a, "task_id", None)
+        if tid and a.cmd not in READ_ONLY_COMMANDS and hq.Task(tid).dir.is_dir():
+            with hq.Task(tid).lock(a.cmd):
+                return a.fn(a) or 0
         return a.fn(a) or 0
     except ERRORS as e:
         print(f"ERROR: {e}", file=sys.stderr)

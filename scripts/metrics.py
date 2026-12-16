@@ -27,7 +27,7 @@ import hqlib as hq  # noqa: E402
 
 SKILL_PATH = re.compile(r"(?<![\w-])(?:[^\s\"']*/)?skills/([A-Za-z0-9._-]+)/SKILL\.md")
 # A read_file call's JSON arguments, whatever the key order ({"Path":..} or {"StartLine":..,"Path":..}).
-AGY_READ = re.compile(r'read_file[^{]{0,8}\{[^{}]{0,300}?"(?:Path|AbsolutePath|path)":"([^"]*?skills/([A-Za-z0-9._-]+)/SKILL\.md)')
+AGY_READ = re.compile(r'read_file[^{]{0,8}\{[^{}]{0,300}?"(?:Path|AbsolutePath|path)":\s*"([^"]*?skills/([A-Za-z0-9._-]+)/SKILL\.md)')
 MAINTENANCE = "/_ai-hq/"  # editing our own skills in _ai-hq is maintenance, not usage
 
 
@@ -236,10 +236,10 @@ def section_models(cutoff: str, lines: list[str], hints: list[str]) -> None:
         by[d["profile"]][d["outcome"]] += 1
         if d["outcome"] == "ok":
             secs[d["profile"]].append(int(d.get("secs", 0)))
-    lines += ["| Profile | Calls | OK | Quota | Error | Timeout | Median time |", "|---|---|---|---|---|---|---|"]
+    lines += ["| Profile | Calls | OK | Quota | Rate-limited | Error | Timeout | Median time |", "|---|---|---|---|---|---|---|---|"]
     for name, c in sorted(by.items()):
         med = f"{statistics.median(secs[name]):.0f}s" if secs[name] else "-"
-        lines.append(f"| {name} | {sum(c.values())} | {c['ok']} | {c['quota']} | {c['error']} | {c['timeout']} | {med} |")
+        lines.append(f"| {name} | {sum(c.values())} | {c['ok']} | {c['quota']} | {c['rate-limited']} | {c['error']} | {c['timeout']} | {med} |")
         if c["quota"] >= 3:
             hints.append(f"{name} hit its quota {c['quota']} times: move it later in the role chains or raise the plan.")
         if c["error"] + c["timeout"] > c["ok"] and sum(c.values()) >= 3:

@@ -47,12 +47,17 @@ it reads the state and prints the one next step, so you never guess the stage.
 3. `council debate` -> `02-debate.md` + `03-plan.md`. Summarize the plan for the user and **stop at Gate #1**.
 4. Implement exactly the plan with `tdd-characterization`, `unslop-refactor` and the repo's own skills.
 5. `council verify` (non-mutating checks from `config/repos.json`, results appended to `04-impl-log.md`)
-   plus browser QA for `hrforte-web-app` UI changes.
+   plus browser QA for `hrforte-web-app` UI changes. NO-TESTS / NOT-RUN rows mean nothing proved the change:
+   Gate #2 stays closed for sensitive changes (migration, auth, payroll...) until a test runs or you record
+   manual evidence under "Manual Evidence" in `04-impl-log.md`; UI changes need the Browser QA line filled.
 6. `council review --author <claude|codex|agy>` -> `05-review.md` + `findings.json`. Fix every CRITICAL,
    `council triage --id R1-2 --status fixed`, verify and review again (a CRITICAL marked fixed on unchanged
    code keeps Gate #2 closed; dismissing a CRITICAL needs `--note` with evidence). Round 2+ reviewers see the
-   earlier findings, so triaged ones are not re-reported. Wrong lane or a repo was missing:
-   `council update -t <ID> --lane L --add-repo <repo> --branch <repo>=<branch>`.
+   earlier findings, so triaged ones are not re-reported. Reviewers also report each acceptance criterion
+   (`ac_coverage`); one reported "missing" blocks Gate #2. Wrong lane or a repo was missing:
+   `council update -t <ID> --lane L --add-repo <repo> --branch <repo>=<branch>` (raising the lane revokes the
+   gates and asks for the bigger lane's research, debate and reviewers again). `council next` uses the same
+   checks as `approve --gate release`, so trust what it says.
 7. **Stop at Gate #2.** Show `04-impl-log.md`, `05-review.md`, `06-release.md`. After the user approves:
    commit -> push -> deploy (the repo's `deploy` skill) -> PR to `develop`, without further prompts.
    Text you write for `hrforte-web-app` (commit, PR, ClickUp, comments, `en-US.json`) uses no em/en dash.

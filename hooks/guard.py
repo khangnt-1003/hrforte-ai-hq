@@ -49,7 +49,14 @@ READERS = {"cat", "less", "more", "head", "tail", "bat", "grep", "rg", "sed", "a
            "curl", "wget", "nc", "tar", "zip", "gzip", "dd", "tee", "vi", "vim", "view", "nano", "code"}
 COPIERS = {"cp", "mv", "scp", "rsync", "install", "ln"}  # only their sources are checked (`cp .env.example .env` is fine)
 GIT_READERS = {"show", "diff", "blame", "cat-file", "grep", "log", "archive"}
-SECRET_MENTION = re.compile(r"[\w./~-]*(?:\.env(?:\.[\w-]+)?|\.(?:env|pem|key|p12|pfx|keystore))(?![\w-])")
+SECRET_MENTION = re.compile(r"[\w./~-]*(?:\.env(?:\.[\w-]+)?|\.(?:env|pem|key|p12|pfx|keystore)|"
+                            r"id_(?:rsa|ed25519|ecdsa|dsa)(?!\.pub))(?![\w-])")
+# Segments that may sit next to a routine (auto-allowed) command without hiding anything dangerous.
+BENIGN_PROGS = {"echo", "printf", "true", "pwd", "ls", "sleep", "date", "wc", "which", "test", "[", "basename",
+                "dirname", "realpath", "head", "tail", "grep", "rg", "sort", "uniq", "cut", "tr", "jq"}
+GIT_BENIGN = {"add", "status", "diff", "log", "show", "fetch", "rev-parse", "rev-list", "ls-files", "merge-base",
+              "remote", "describe", "shortlog", "blame", "grep", "for-each-ref", "show-ref", "cat-file", "tag"}
+DEPLOY_SH_BENIGN = {"status", "stage", "conflicts", "save-start", "restore-start", "sync-develop", "abort"}
 WRAPPERS = {"sudo", "time", "command", "exec", "nohup", "nice", "env", "xargs", "caffeinate", "timeout"}
 SHELLS = {"bash", "sh", "zsh", "dash", "ksh", "fish", "pwsh", "powershell", "cmd"}
 MIGRATION = re.compile(r"(migration:run|migration:revert|schema:sync|schema:drop|db:seed|seed:run|"
@@ -109,6 +116,10 @@ class HeredocScript(Exception):
     """A here-document fed to an interpreter mentions git/PR/deploy operations: the guard cannot judge it."""
 
 
+class HeredocSecret(Exception):
+    """A here-document script names a secret file."""
+
+
 def strip_heredocs(command: str) -> str:
     """Drop here-document bodies, which are data for the program, not shell commands (`python3 - <<EOF`,
     `git commit -F - <<EOF`). A body fed to a shell (`bash <<EOF`) stays and is checked line by line.
@@ -128,9 +139,12 @@ def strip_heredocs(command: str) -> str:
             body.append(lines[i])
             i += 1
         i += 1  # the terminator line
+        text = "\n".join(body)
         if prog in SHELLS or prog == "eval":
             out.extend(body)
-        elif prog != "git" and SENSITIVE.search("\n".join(body)):
+        elif prog in READERS and any(secret_in(x) for x in re.split(r"[\s'\"(),;]+", text)):
+            raise HeredocSecret(f"the here-document script for '{prog}' names a secret file")
+        elif prog != "git" and SENSITIVE.search(text):
             raise HeredocScript(f"a here-document script for '{prog or '?'}' mentions git/PR/deploy operations")
     return "\n".join(out)
 
@@ -281,6 +295,59 @@ def gate_approved(cwd: Path, branch: str, rev: str) -> bool:
                == "APPROVED" for t in tasks)
 
 
+class GateBlocked(Exception):
+    """A council task owns the code being shipped and its Gate #2 does not cover it."""
+
+
+def tasks_owning(cwd: Path, rev: str) -> list:
+    """Open council tasks of this repo whose release branch (local or origin) contains commit `rev`, where `rev` is
+    not already in the task's base branch. Works with commit ids, which is what a deployment branch records."""
+    repo_name = hq.canonical_repo_name(cwd)
+    sha = hq.git(cwd, "rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}")
+    if not repo_name or not sha:
+        return []
+    is_anc = lambda a, b: hq.run(["git", "-C", str(cwd), "merge-base", "--is-ancestor", a, b]).returncode == 0
+    out = []
+    for t in hq.all_tasks():
+        if t.corrupt:
+            raise RuntimeError(f"council task {t.id} has a corrupt meta.json")
+        branch = t.meta.get("branches", {}).get(repo_name)
+        if t.meta.get("closed") or repo_name not in t.repos or not branch:
+            continue
+        base = hq.resolve_base(cwd, t.base)
+        if base and is_anc(sha, base):
+            continue
+        for ref in (f"refs/heads/{branch}", f"refs/remotes/origin/{branch}"):
+            tip = hq.git(cwd, "rev-parse", "--verify", "--quiet", ref)
+            if tip and (tip == sha or is_anc(sha, tip)):
+                out.append(t)
+                break
+    return out
+
+
+def ship_reasons(cwd: Path, rev: str, c: dict, judged: set | None = None) -> list[str]:
+    """Why shipping commit `rev` needs the user ([] = routine). If a council task owns it, its Gate #2 decides:
+    approved for exactly this code = the user's consent ([]); otherwise GateBlocked (refuse).
+    `judged` collects task ids already judged on a newer commit of the same push (older states are skipped)."""
+    repo_name = hq.canonical_repo_name(cwd)
+    tasks = tasks_owning(cwd, rev)
+    if judged is not None and tasks and all(t.id in judged for t in tasks):
+        return []
+    for t in tasks:
+        if judged is not None:
+            judged.add(t.id)
+        state = t.gate_state("release", code_override={repo_name: hq.code_fingerprint(cwd, t.base, rev=rev)})
+        if state != "APPROVED":
+            raise GateBlocked(f"Council task {t.id} owns {rev[:12]} and its release gate is {state} for that code. "
+                              f"`council next --task-id {t.id}`.")
+    if tasks:
+        return []
+    try:
+        return hq.change_risk(cwd, rev, c.get("default_base", "develop"), repo_name)
+    except Exception as e:  # cannot judge -> not routine
+        return [f"cannot assess the change ({e})"]
+
+
 def merging(cwd: Path) -> bool:
     return bool(hq.git(cwd, "rev-parse", "--verify", "--quiet", "MERGE_HEAD"))
 
@@ -288,16 +355,6 @@ def merging(cwd: Path) -> bool:
 def deploy_env_is_routine(branch: str, c: dict) -> bool:
     envs = hq.autonomy(c).get("auto_deploy_envs", [])
     return bare(branch) in {c["deployment_branch_prefix"] + e for e in envs}
-
-
-def risk_of(cwd: Path, rev: str, c: dict) -> list[str]:
-    """Reasons why shipping rev needs the user ([] = routine). Gate #2 approval of that exact code counts as consent."""
-    if gate_approved(cwd, bare(rev), rev):
-        return []
-    try:
-        return hq.change_risk(cwd, rev, c.get("default_base", "develop"), hq.canonical_repo_name(cwd))
-    except Exception as e:  # cannot judge -> not routine
-        return [f"cannot assess the change ({e})"]
 
 
 def deploy_merge(cwd: Path, c: dict, dst: str, sources: list[str]) -> tuple[str, str]:
@@ -310,7 +367,10 @@ def deploy_merge(cwd: Path, c: dict, dst: str, sources: list[str]) -> tuple[str,
         return "ask", f"DEPLOY: merge into {dst} without a named source branch: the user confirms."
     if not deploy_env_is_routine(dst, c):
         return "ask", f"DEPLOY into {dst}: not a routine environment (autonomy.auto_deploy_envs). The user confirms."
-    reasons = [f"{s}: {r}" for s in sources for r in risk_of(cwd, s, c)]
+    try:
+        reasons = [f"{s}: {r}" for s in sources for r in ship_reasons(cwd, s, c)]
+    except GateBlocked as e:
+        return "deny", "Deploy blocked. " + str(e)
     if reasons:
         return "ask", f"DEPLOY {', '.join(sources)} -> {dst} may change existing behaviour: " + "; ".join(reasons)
     return "allow", f"routine DEPLOY {', '.join(sources)} -> {dst}: small, mostly additive change (autonomy policy)."
@@ -327,17 +387,33 @@ def deploy_push(cwd: Path, c: dict, remote: str, src: str, dst: str) -> tuple[st
         return "ask", f"DEPLOY push to {dst}: {remote}/{dst} is unknown here (first push or not fetched). The user confirms."
     lines = hq.git(cwd, "rev-list", "--first-parent", "--parents", f"{remote_ref}..{src}").splitlines()
     reasons: list[str] = []
-    for line in lines:
-        sha, *parents = line.split()
-        if len(parents) < 2:
-            reasons.append(f"{sha[:9]} is a direct commit on the deployment branch, not a merge")
-            continue
-        # What a plain merge would produce (exit 1 = conflicts; its tree then has conflict markers).
-        mt = hq.run(["git", "-C", str(cwd), "merge-tree", "--write-tree", parents[0], parents[1]])
-        clean = mt.stdout.split("\n", 1)[0].strip() if mt.returncode in (0, 1) else ""
-        if mt.returncode == 1 or (clean and clean != hq.git(cwd, "rev-parse", f"{sha}^{{tree}}")):
-            reasons.append(f"merge {sha[:9]} contains a hand/AI conflict resolution")
-        reasons += [f"{parents[1][:9]}: {r}" for r in risk_of(cwd, parents[1], c)]
+    ff_checked = False
+    judged: set[str] = set()
+    prefix = c["deployment_branch_prefix"]
+    try:
+        for line in lines:
+            sha, *parents = line.split()
+            if len(parents) < 2:
+                # Fast-forward merge (`git merge <release>` without --no-ff) or a direct commit on the deploy branch?
+                owners = [r for r in hq.git(cwd, "for-each-ref", "--contains", sha, "--format=%(refname:short)",
+                                            "refs/heads", "refs/remotes").splitlines()
+                          if r and not bare(r).startswith(prefix) and not r.endswith("/HEAD")]
+                if not owners:
+                    reasons.append(f"{sha[:9]} is a direct commit on the deployment branch, not a merge")
+                elif tasks_owning(cwd, sha):
+                    reasons += [f"{sha[:9]} ({owners[0]}): {r}" for r in ship_reasons(cwd, sha, c, judged)]
+                elif not ff_checked:  # newest fast-forwarded commit carries the whole change: judge it once
+                    ff_checked = True
+                    reasons += [f"{sha[:9]} ({owners[0]}): {r}" for r in ship_reasons(cwd, sha, c)]
+                continue
+            # What a plain merge would produce (exit 1 = conflicts; its tree then has conflict markers).
+            mt = hq.run(["git", "-C", str(cwd), "merge-tree", "--write-tree", parents[0], parents[1]])
+            clean = mt.stdout.split("\n", 1)[0].strip() if mt.returncode in (0, 1) else ""
+            if mt.returncode == 1 or (clean and clean != hq.git(cwd, "rev-parse", f"{sha}^{{tree}}")):
+                reasons.append(f"merge {sha[:9]} contains a hand/AI conflict resolution")
+            reasons += [f"{parents[1][:9]}: {r}" for r in ship_reasons(cwd, parents[1], c, judged)]
+    except GateBlocked as e:
+        return "deny", "Deploy blocked. " + str(e)
     if reasons:
         return "ask", f"DEPLOY push to {dst} needs your confirmation: " + "; ".join(reasons)
     return "allow", f"routine DEPLOY push to {dst} ({len(lines)} new commit(s), clean merges of routine changes)."
@@ -478,8 +554,12 @@ def check_segment(tokens: list[str], cwd: Path, c: dict, branches: dict, depth: 
     if not tokens:
         return None
     prog = os.path.basename(tokens[0])
-    if prog in SHELLS and len(tokens) > 1 and os.path.basename(tokens[1]) == "deploy.sh":
-        tokens, prog = tokens[1:], "deploy.sh"
+    if prog in SHELLS:  # `bash [-e -x ...] path/deploy.sh ...`
+        i = 1
+        while i < len(tokens) and tokens[i].startswith("-") and tokens[i] not in ("-c", "-Command", "/c"):
+            i += 1
+        if i < len(tokens) and os.path.basename(tokens[i]) == "deploy.sh":
+            tokens, prog = tokens[i:], "deploy.sh"
     if prog == "deploy.sh":
         return check_deploy_script(tokens[1:], cwd, c, branches)
 
@@ -538,8 +618,35 @@ def check_segment(tokens: list[str], cwd: Path, c: dict, branches: dict, depth: 
     return None
 
 
+def benign(tokens: list[str], cwd: Path) -> bool:
+    """A segment that changes nothing important, so it may share a line with an auto-allowed command."""
+    tokens = unwrap(tokens)
+    if not tokens:
+        return True
+    prog = os.path.basename(tokens[0])
+    if prog in BENIGN_PROGS:
+        return True
+    if prog == "deploy.sh":
+        return len(tokens) > 1 and tokens[1] in DEPLOY_SH_BENIGN
+    if prog == "gh":
+        return len(tokens) > 2 and tokens[1] == "pr" and tokens[2] in ("view", "list", "status", "checks", "diff")
+    if prog == "git":
+        try:
+            sub, args, _ = parse_git(tokens, cwd)
+        except Unparseable:
+            return False
+        if sub in GIT_BENIGN:
+            return not (sub in ("tag", "remote") and any(a in ("-d", "--delete", "remove", "rm", "set-url") for a in args))
+        if sub in ("checkout", "switch"):  # moving to a branch keeps local changes; restoring files discards them
+            return bool(new_branch(sub, args)) and not any(a in ("-f", "--force", "--discard-changes") for a in args)
+    return False
+
+
 def decide_line(command: str, cwd: Path, c: dict, branches: dict, depth: int = 0) -> tuple[str, str] | None:
+    """Most severe decision of all segments. An "allow" is only returned when every other segment is known to be
+    harmless: `rm -rf x && git commit` must not be auto-approved as a whole (it goes to the normal permission flow)."""
     best: tuple[str, str] | None = None
+    unknown = False
     seg_cwd = cwd
     for seg in split_segments(command):
         if seg and seg[0] == "cd":
@@ -547,8 +654,12 @@ def decide_line(command: str, cwd: Path, c: dict, branches: dict, depth: int = 0
             seg_cwd = (seg_cwd / os.path.expanduser(target)).resolve()
             continue
         r = check_segment(seg, seg_cwd, c, branches, depth)
+        if r is None and not benign(seg, seg_cwd):
+            unknown = True
         if r and (best is None or RANK[r[0]] > RANK[best[0]]):
             best = r
+    if best and best[0] == "allow" and unknown:
+        return None
     return best
 
 
@@ -558,6 +669,8 @@ def decide(command: str, cwd: Path) -> tuple[str, str] | None:
         best = decide_line(command, cwd, c, {})
     except ShellAlias as e:
         return "ask", f"{e}. The user confirms."
+    except HeredocSecret as e:
+        return "deny", f"Refused: {e}. Ask the user for the specific value instead."
     except HeredocScript as e:
         return "ask", f"Could not analyse this command safely ({e}). The user confirms."
     except Unparseable as e:

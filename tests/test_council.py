@@ -428,6 +428,137 @@ class VerifyPlanning(FakeWorld):
         self.assertEqual(t.meta["branches"]["time-tracker-api"], "feat/tt")
         self.assertEqual(t.meta["gates"], {})  # the plan did not cover the new repo
 
+    def reviewed(self, task, lane, reviewers):
+        """Task at lane `lane`, verified and reviewed APPROVED by `reviewers`."""
+        self.start(task, lane=lane)
+        if lane != "S":
+            self.assertEqual(run("research", "-t", task)[0], 0)
+        self.assertEqual(run("debate", "-t", task)[0], 0)
+        self.assertEqual(run("approve", "-t", task, "--gate", "plan", "--yes")[0], 0)
+        (self.repo / "src" / "a.ts").write_text("export const a = 7;\n")
+        self.assertEqual(run("verify", "-t", task)[0], 0)
+        for r in reviewers:
+            self.answers[("review-r1", r)] = review_answer("APPROVED", [])
+        self.assertEqual(run("review", "-t", task, "--author", "claude")[0], 0)
+
+    def test_lane_upgrade_cannot_reuse_a_smaller_review(self):
+        self.reviewed("CU-20", "S", ["codex"])
+        self.assertEqual(council.next_step(hq.Task("CU-20"))[0], "6-release-gate")
+        rc, out = run("update", "-t", "CU-20", "--lane", "L")
+        self.assertEqual(rc, 0, out)
+        t = hq.Task("CU-20")
+        self.assertEqual(t.meta["gates"], {})          # plan gate revoked
+        self.assertEqual(council.next_step(t)[0], "2-research")  # lane L needs the research lane S skipped
+        self.assertEqual(run("research", "-t", "CU-20")[0], 0)
+        self.assertEqual(council.next_step(hq.Task("CU-20"))[0], "3-plan")  # then a new debate at lane L
+        self.assertEqual(run("debate", "-t", "CU-20")[0], 0)
+        self.assertEqual(run("approve", "-t", "CU-20", "--gate", "plan", "--yes")[0], 0)
+        stage, msg = council.next_step(hq.Task("CU-20"))
+        self.assertEqual(stage, "5-review")
+        self.assertIn("1/2", msg)
+        self.assertEqual(run("approve", "-t", "CU-20", "--gate", "release", "--yes")[0], 2)
+
+    def test_next_and_release_gate_always_agree(self):
+        self.reviewed("CU-21", "M", ["codex", "agy"])
+        t = hq.Task("CU-21")
+        t.meta["review"]["verdicts"]["agy"] = "CHANGES_REQUESTED"  # asked for changes without any finding
+        t.save()
+        stage, msg = council.next_step(hq.Task("CU-21"))
+        self.assertNotEqual(stage, "6-release-gate")
+        self.assertIn("without", msg)
+        self.assertEqual(run("approve", "-t", "CU-21", "--gate", "release", "--yes")[0], 2)
+
+    def test_re_reported_finding_counts_for_this_round(self):
+        old = [{"id": "F1", "severity": "WARNING", "status": "open", "repo": "r", "file": "a.ts", "line": 3,
+                "title": "OT rounding drops cents", "round": 1, "reporters": ["agy"]}]
+        again = [{"severity": "WARNING", "repo": "r", "file": "a.ts", "line": 4, "title": "OT rounding drops cents",
+                  "reporters": ["agy"]}]
+        merged = council.merge_findings(old, again, 2)
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0]["last_round"], 2)
+
+    def test_sensitive_change_without_tests_needs_evidence(self):
+        self.start("CU-22")
+        self.assertEqual(run("research", "-t", "CU-22")[0], 0)
+        self.assertEqual(run("debate", "-t", "CU-22")[0], 0)
+        self.assertEqual(run("approve", "-t", "CU-22", "--gate", "plan", "--yes")[0], 0)
+        (self.repo / "src" / "migrations").mkdir(parents=True, exist_ok=True)
+        (self.repo / "src" / "migrations" / "1-ot.ts").write_text("export class M {}\n")
+        saved = council.run_check
+        council.run_check = lambda argv, cwd, timeout_s: (0, "No tests found, exiting with code 0")
+        try:
+            rc, out = run("verify", "-t", "CU-22")
+        finally:
+            council.run_check = saved
+        self.assertEqual(rc, 0, out)
+        self.assertIn("NO-TESTS", out)
+        for r in ("codex", "agy"):
+            self.answers[("review-r1", r)] = review_answer("APPROVED", [])
+        self.assertEqual(run("review", "-t", "CU-22", "--author", "claude")[0], 0)
+        stage, msg = council.next_step(hq.Task("CU-22"))
+        self.assertEqual(stage, "5-fix")
+        self.assertIn("sensitive change", msg)
+        log = hq.Task("CU-22").path("04-impl-log.md")
+        log.write_text(log.read_text().replace(
+            "- Migration up/down on local PG + MSSQL: _(commands + exit codes)_",
+            "- Migration up/down on local PG + MSSQL: yarn migration:run then revert, both exit 0"))
+        self.assertEqual(council.next_step(hq.Task("CU-22"))[0], "6-release-gate")
+
+    def test_missing_acceptance_criterion_blocks_release(self):
+        self.start("CU-23")
+        self.assertEqual(run("research", "-t", "CU-23")[0], 0)
+        self.assertEqual(run("debate", "-t", "CU-23")[0], 0)
+        self.assertEqual(run("approve", "-t", "CU-23", "--gate", "plan", "--yes")[0], 0)
+        (self.repo / "src" / "a.ts").write_text("export const a = 9;\n")
+        self.assertEqual(run("verify", "-t", "CU-23")[0], 0)
+        ans = "```json\n" + json.dumps({"verdict": "APPROVED", "findings": [], "ac_coverage": [
+            {"ac": "AC1", "status": "covered", "evidence": "a.spec.ts"},
+            {"ac": "AC2", "status": "missing", "evidence": "overnight shift not handled"}]}) + "\n```"
+        self.answers[("review-r1", "codex")] = ans
+        self.answers[("review-r1", "agy")] = review_answer("APPROVED", [])
+        self.assertEqual(run("review", "-t", "CU-23", "--author", "claude")[0], 0)
+        self.assertIn("AC2", hq.Task("CU-23").path("05-review.md").read_text())
+        stage, msg = council.next_step(hq.Task("CU-23"))
+        self.assertEqual(stage, "5-fix")
+        self.assertIn("AC2", msg)
+
+    def test_editing_the_brief_after_plan_approval_makes_it_stale(self):
+        self.to_implemented("CU-24")
+        t = hq.Task("CU-24")
+        self.assertEqual(t.gate_state("plan"), "APPROVED")
+        t.path("00-brief.md").write_text(t.path("00-brief.md").read_text() + "\nAC3: also weekends.\n")
+        self.assertEqual(hq.Task("CU-24").gate_state("plan"), "STALE")
+
+    def test_skill_router_sees_all_installed_skills(self):
+        skills = {f"skill-{i:02d}": "generic helper" for i in range(40)}
+        skills["verify"] = "Run the repo's verification before claiming a change is done. Use when finishing work."
+        skills["payroll-statutory-math"] = "Payroll, OT and statutory rounding rules. Use when touching payroll or OT."
+        picked = council.route_skills(skills, "Fix OT rounding in payroll export, then verify")
+        self.assertEqual(picked[:2], ["payroll-statutory-math", "verify"])
+        sk = self.repo / ".agents" / "skills" / "zz-late" / "SKILL.md"
+        sk.parent.mkdir(parents=True)
+        sk.write_text("---\nname: zz-late\ndescription: OT rounding helper. Use when OT is wrong.\n---\n")
+        t = self.start("CU-25")
+        block = council.access_block(t)
+        self.assertIn("most relevant skill `zz-late`", block)
+
+    def test_concurrent_commands_cannot_lose_updates(self):
+        t = self.start("CU-26")
+        a, b = hq.Task("CU-26"), hq.Task("CU-26")
+        a.meta["lane"] = "L"
+        a.save()
+        b.meta["title"] = "other"
+        with self.assertRaises(hq.TaskBusy):
+            b.save()  # would silently drop a's lane change
+        self.assertEqual(hq.Task("CU-26").meta["lane"], "L")
+        with hq.Task("CU-26").lock("review"):
+            rc, out = run("update", "-t", "CU-26", "--lane", "M")
+            self.assertEqual(rc, 2)
+            self.assertIn("already running", out)
+            self.assertEqual(run("next", "-t", "CU-26")[0], 0)  # read-only commands are never blocked
+        self.assertEqual(run("update", "-t", "CU-26", "--lane", "M")[0], 0)
+        self.assertFalse((t.dir / ".lock").exists())
+
     def test_risk_command(self):
         (self.repo / "src" / "b.ts").write_text("export const b = 1;\n")
         sh(self.repo, "git", "add", "-A")
