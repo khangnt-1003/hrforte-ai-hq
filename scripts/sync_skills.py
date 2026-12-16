@@ -251,16 +251,39 @@ def sync_checkout(repo_name: str, checkout: Path, quiet: bool = True) -> list[st
     return warnings
 
 
+def checkout_status(repo_name: str, checkout: Path) -> dict[str, list[str]]:
+    """What a checkout has of what _ai-hq would install: ok / missing / outdated / native (the company's own
+    skill of the same name wins). Read-only."""
+    out: dict[str, list[str]] = {"ok": [], "missing": [], "outdated": [], "native": []}
+    for name, src in skill_sources(repo_name).items():
+        dest = checkout / ".agents" / "skills" / name
+        if hq.tracked(checkout, f".agents/skills/{name}"):
+            out["native"].append(name)
+        elif not dest.is_dir():
+            out["missing"].append(name)
+        else:
+            out["ok" if tree_hash(dest) == tree_hash(src) else "outdated"].append(name)
+    overlay_root = hq.OVERLAYS_DIR / repo_name
+    for f in sorted(overlay_root.iterdir()) if overlay_root.is_dir() else []:
+        if f.is_file() and not hq.tracked(checkout, f.name):
+            dest = checkout / f.name
+            key = "missing" if not dest.is_file() else ("ok" if dest.read_bytes() == f.read_bytes() else "outdated")
+            out[key].append(f.name)
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
     global DRY
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--repos", "-r", help="comma list (default: enabled repos in config/repos.json)")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--check", action="store_true",
+                    help="only report missing/outdated skills per checkout (exit 1 if any, 2 on error); changes nothing")
     a = ap.parse_args(argv)
-    DRY = a.dry_run
+    DRY = a.dry_run or a.check
     repos = [r.strip() for r in a.repos.split(",")] if a.repos else hq.enabled_repos()
     print(f"Workspace: {hq.workspace_root()}")
-    total_warn = 0
+    total_warn = stale = errors = 0
     for repo_name in repos:
         rp = hq.repo_path(repo_name)
         if not hq.is_git_repo(rp):
@@ -268,8 +291,26 @@ def main(argv: list[str] | None = None) -> int:
             continue
         print(f"  {repo_name}:")
         for wt in hq.worktrees(rp):
+            if DRY:
+                try:
+                    st = checkout_status(repo_name, wt)
+                except (hq.GitError, OSError) as e:
+                    print(f"    [ERROR] {wt}: {e}")
+                    errors += 1
+                    continue
+                need = len(st["missing"]) + len(st["outdated"])
+                stale += need
+                print(f"    [{'SYNC NEEDED' if need else 'OK'}] {wt}: installed {len(st['ok'])}, missing "
+                      f"{len(st['missing'])}, outdated {len(st['outdated'])}, company's own {len(st['native'])}"
+                      + (f" ({', '.join((st['missing'] + st['outdated'])[:6])})" if need else ""))
+                if a.check:
+                    continue
             total_warn += len(sync_checkout(repo_name, wt, quiet=False))
-    print(f"Done{' (dry run)' if DRY else ''}. Warnings: {total_warn}")
+    if a.check:
+        print(f"Check done. {stale} skill(s)/file(s) to sync{'; run sync_skills.py' if stale else ''}.")
+        return 2 if errors else (1 if stale else 0)
+    print(f"Done{' (dry run)' if DRY else ''}. Warnings: {total_warn}"
+          + (f". {stale} skill(s)/file(s) would be synced." if DRY else ""))
     return 1 if total_warn else 0
 
 

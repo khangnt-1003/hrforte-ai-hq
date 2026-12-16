@@ -653,7 +653,8 @@ class VerifyPlanning(FakeWorld):
         t.path("04-impl-log.md").write_text("## Manual Evidence\n" + "\n".join(lines) + "\n")
         self.assertEqual([x for _, x in t.manual_evidence()], lines[4:])
         t.meta["verify"] = {"ui": ["hrforte-web-app"], "no_tests": ["hrforte-web-app:unit-tests"],
-                            "sensitive": ["hrforte-web-app/src/auth/x.ts"]}
+                            "sensitive": ["hrforte-web-app/src/auth/x.ts"],
+                            "code": {"hr-leave-module": "a", "hrforte-web-app": "b"}}
         self.assertEqual(len(t.evidence_problems()), 1)  # web-app UI ok, but its sensitive change has no evidence
 
     def test_review_rounds_and_finding_ids_are_never_reused(self):
@@ -702,6 +703,51 @@ class VerifyPlanning(FakeWorld):
         out = council.latest_impl_log(log)
         self.assertIn("|real|", out)
         self.assertNotIn("|dry|", out)
+
+    def test_newest_manual_result_wins(self):
+        self.reviewed("CU-50", "M", ["codex", "agy"])
+        t = hq.Task("CU-50")
+        t.meta["verify"]["ui"] = ["hr-leave-module"]
+        t.save()
+        log = t.path("04-impl-log.md")
+        ok = "- Browser QA (hr-leave-module): PASS | open attendance | zero console errors\n"
+        log.write_text(hq.read(log) + "\n## Manual Evidence\n" + ok)
+        self.assertEqual(run("approve", "-t", "CU-50", "--gate", "release", "--yes")[0], 0)
+        log.write_text(hq.read(log) + "\n## Manual Evidence\n- Browser QA (hr-leave-module): FAIL | open attendance | page crashed\n")
+        t = hq.Task("CU-50")
+        self.assertEqual(t.gate_state("release"), "STALE")
+        self.assertIn("failed", council.next_step(t)[1])
+        log.write_text(hq.read(log) + "\n## Manual Evidence\n" + ok)  # fixed and re-tested
+        self.assertEqual(hq.Task("CU-50").gate_state("release"), "APPROVED")
+        log.write_text(hq.read(log) + "\n## Manual Evidence\n- Browser QA (hr-leave-module): pending | re-test |\n")
+        self.assertEqual(hq.Task("CU-50").gate_state("release"), "STALE")  # newest is not a PASS any more
+
+    def test_partial_reverify_after_release_approval_withdraws_it(self):
+        other = make_repo(self.ws, "hrforte-web-app", "feat/CU-1")
+        rc, out = run("init", "-t", "CU-51", "--title", "x", "--repos", "hr-leave-module,hrforte-web-app",
+                      "--branch", "feat/CU-1")
+        self.assertEqual(rc, 0, out)
+        brief = hq.Task("CU-51").path("00-brief.md")
+        brief.write_text(hq.read(brief) + "\nProblem: x\n")
+        for cmd in (["research"], ["debate"], ["approve", "--gate", "plan", "--yes"]):
+            self.assertEqual(run(cmd[0], "-t", "CU-51", *cmd[1:])[0], 0)
+        (self.repo / "src" / "a.ts").write_text("export const a = 12;\n")
+        (other / "src" / "a.ts").write_text("export const a = 12;\n")
+        self.assertEqual(run("verify", "-t", "CU-51")[0], 0)
+        for r in ("codex", "agy"):
+            self.answers[("review-r1", r)] = review_answer("APPROVED", [])
+        self.assertEqual(run("review", "-t", "CU-51", "--author", "claude")[0], 0)
+        self.assertEqual(run("approve", "-t", "CU-51", "--gate", "release", "--yes")[0], 0)
+        self.assertEqual(run("verify", "-t", "CU-51", "--repos", "hr-leave-module")[0], 0)
+        t = hq.Task("CU-51")
+        self.assertEqual(t.gate_state("release"), "STALE")
+        self.assertNotEqual(council.next_step(t)[0], "7-release")
+
+    def test_raised_critical_is_judged_on_the_code_where_it_was_raised(self):
+        base = {"repo": "r", "file": "a.ts", "line": 3, "title": "OT rounding drops cents"}
+        old = [dict(base, id="R1-1", severity="INFO", status="wontfix", round=1, code="v1", reporters=["agy"])]
+        m = council.merge_findings(old, [dict(base, severity="CRITICAL", reporters=["codex"])], 2, {"r": "v2"})
+        self.assertEqual((m[0]["code"], m[0]["raised_round"], m[0]["id"]), ("v2", 2, "R1-1"))
 
     def test_editing_the_brief_after_plan_approval_makes_it_stale(self):
         self.to_implemented("CU-24")

@@ -451,18 +451,32 @@ class Task:
         field, FAIL, a bare PASS or a missing field do not count."""
         text = read(self.path("04-impl-log.md"))
         body = "\n".join(m.group(1) for m in re.finditer(r"^## Manual Evidence[^\n]*\n(.*?)(?=^## |\Z)", text, re.S | re.M))
-        out = []
+        return [(label, line) for label, (status, line) in self.evidence_status().items() if status == "PASS"]
+
+    def evidence_status(self) -> dict[str, tuple[str, str]]:
+        """label -> (status, line) of the NEWEST line for each check (lines are appended over time, so a later
+        "- Browser QA (web): FAIL | ..." replaces an earlier PASS of the same label). Status is PASS (all fields
+        real), FAIL, or OPEN (pending / TODO / incomplete)."""
+        text = read(self.path("04-impl-log.md"))
+        body = "\n".join(m.group(1) for m in re.finditer(r"^## Manual Evidence[^\n]*\n(.*?)(?=^## |\Z)", text, re.S | re.M))
+        out: dict[str, tuple[str, str]] = {}
         for line in body.splitlines():
             line = line.strip()
             if not line.startswith("-") or ":" not in line or "_(" in line:
                 continue
             label, value = line[1:].split(":", 1)
+            key = re.sub(r"[\s`*]+", " ", label).strip().lower()
             fields = [x.strip() for x in value.split("|")]
-            if len(fields) < 3 or fields[0].upper() != "PASS":
-                continue
-            if any(len(x) < 2 or EVIDENCE_PLACEHOLDER.search(x) for x in fields[1:]):
-                continue
-            out.append((label.strip(), line))
+            head = fields[0].upper()
+            if head.startswith("FAIL"):
+                status = "FAIL"
+            elif head == "PASS" and len(fields) >= 3 and not any(len(x) < 2 or EVIDENCE_PLACEHOLDER.search(x)
+                                                                 for x in fields[1:]):
+                status = "PASS"
+            else:
+                status = "OPEN"
+            out.pop(key, None)  # keep insertion order = newest last
+            out[key] = (status, line)
         return out
 
     def evidence_problems(self) -> list[str]:
@@ -472,6 +486,11 @@ class Task:
         if not vf or vf.get("simulated"):
             return []
         problems = []
+        if set(vf.get("code", {})) != set(self.repos):  # a partial re-verify does not keep a full approval alive
+            problems.append(f"last verify did not cover all repos: {sorted(set(self.repos) - set(vf.get('code', {})))}")
+        for status, line in self.evidence_status().values():
+            if status == "FAIL":
+                problems.append(f"manual check failed (newest result): {line[:140]}")
         if vf.get("no_checks"):
             problems.append(f"no automated check ran for changed code in: {', '.join(vf['no_checks'])}")
         ev = self.manual_evidence()

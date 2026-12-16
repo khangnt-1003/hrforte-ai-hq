@@ -47,7 +47,9 @@ thứ guard kiểm tra trước khi ship) thành STALE khi:
 - brief hoặc plan khác bản lúc duyệt, kể cả khi Gate #1 đã được duyệt lại;
 - một lần verify thật **sau** khi duyệt bị fail, dù code không đổi;
 - evidence bắt buộc nay bị thiếu (`Task.evidence_problems`, cùng hàm mà `council next` dùng), trừ rủi ro anh đã
-  chấp nhận lúc duyệt.
+  chấp nhận lúc duyệt. Mỗi hạng mục evidence (theo nhãn) chỉ lấy dòng **mới nhất**: PASS rồi FAIL là chặn, FAIL rồi
+  PASS là qua, còn dòng mới nhất là pending/TODO thì không tính;
+- lần verify gần nhất không phủ đủ mọi repo của task (verify lại riêng một repo sau khi duyệt).
 
 Verify / review `--dry-run` không bao giờ thay thế kết quả thật, và reviewer luôn được xem lần verify thật gần nhất.
 Số vòng review (và ID finding `R<n>-<k>`) không bao giờ bị dùng lại. Một finding được vòng sau báo nặng hơn sẽ lấy
@@ -73,7 +75,7 @@ nhau.
 | `scripts/council.py` | CLI chính: `init (--request/--request-file/--clickup) confirm-brief update research debate approve revoke verify review triage blast risk next status stats models doctor metrics close worktree`. |
 | `scripts/models.py` | Gọi model: profile (CLI + tham số + họ model), chuỗi fallback theo vai, nhận diện hết quota -> cooldown -> model kế tiếp, chọn reviewer độc lập, ghi `tasks/_metrics/model-runs.jsonl`. |
 | `scripts/metrics.py` | `council metrics`: đo hiệu quả (task, độ chính xác reviewer, model lỗi/hết quota, skill được dùng ở Claude/Codex/agy, quyết định của guard) + gợi ý. |
-| `scripts/sync_skills.py` | Copy shared skills + overlay vào **mọi checkout và worktree**, ghi `.git/info/exclude`, không bao giờ đè file company đang track, dọn skill đã bỏ. Manifest lưu hash nội dung: skill không đổi thì bỏ qua, skill bị sửa tay trong checkout thì cảnh báo, và luôn copy sang thư mục tạm rồi mới swap (không bao giờ để skill dở dang). |
+| `scripts/sync_skills.py` | Copy shared skills + overlay vào **mọi checkout và worktree**, ghi `.git/info/exclude`, không bao giờ đè file company đang track, dọn skill đã bỏ. `--check` chỉ báo skill thiếu/cũ theo từng checkout (exit 1 = cần sync). Manifest lưu hash nội dung: skill không đổi thì bỏ qua, skill bị sửa tay trong checkout thì cảnh báo, và luôn copy sang thư mục tạm rồi mới swap (không bao giờ để skill dở dang). |
 | `scripts/install_guards.py` | Cài hook Claude Code + deny đọc `.env`/`*.env`/key; Codex: cấm commit/push/merge/deploy.sh/PR/gate (`~/.codex/rules/ai-hq.rules`); agy: cấm push nhánh bảo vệ, force push, viết lại lịch sử, merge PR, gate (`permissions.deny`), còn commit/push/deploy thì agy hỏi anh; house rules vào `~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md`. Có `--uninstall`. |
 | `scripts/check_skills.py` | Phát hiện skill lỗi thời: lệnh `yarn/npm` không tồn tại, đường dẫn không còn, description không nói "Use when". |
 | `scripts/bootstrap.py` | Cài máy 1 lệnh: check CLI -> sync -> guards -> check skills -> báo branch từng repo. |

@@ -91,6 +91,23 @@ class SyncSkills(unittest.TestCase):
         self.assertEqual(skill.joinpath("SKILL.md").read_text(), "old version\n")
         self.assertFalse(backup.exists())
 
+    def test_check_reports_missing_and_outdated_without_writing(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = sync_skills.main(["--check", "--repos", "hr-leave-module"])
+        self.assertEqual(rc, 1)
+        self.assertIn("SYNC NEEDED", out.getvalue())
+        self.assertFalse((self.repo / ".agents/skills/blast-radius").exists())  # nothing written
+        self.sync()
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(sync_skills.main(["--check", "--repos", "hr-leave-module"]), 0)
+        (self.repo / ".agents/skills/blast-radius/SKILL.md").write_text("edited\n")
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(sync_skills.main(["--check", "--repos", "hr-leave-module"]), 1)
+        self.assertIn("outdated 1", out.getvalue())
+
     def test_first_run_never_deletes_unknown_local_folder(self):
         mine = self.repo / ".agents/skills/blast-radius"
         mine.mkdir(parents=True)

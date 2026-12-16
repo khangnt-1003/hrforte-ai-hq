@@ -8,6 +8,7 @@ it has the flow diagram and the code map.
 ```bash
 python3 -m unittest discover -s tests      # must stay green; uses throw-away git repos, never real ones
 python3 scripts/check_skills.py            # must report 0 errors after any skill edit
+python3 scripts/sync_skills.py --check     # which checkout/worktree misses or has outdated skills (writes nothing)
 ./scripts/council.sh --dry-run <command>   # exercise the CLI without calling models or running checks
 ./scripts/council.sh models               # role chains / cooldowns; `doctor --live` pings real models
 ```

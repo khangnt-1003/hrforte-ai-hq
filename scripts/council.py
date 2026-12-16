@@ -657,6 +657,9 @@ def merge_findings(existing: list[dict], new: list[dict], round_no: int,
             was = old.get("severity") if old.get("severity") in SEVERITIES else "INFO"
             if SEVERITIES.index(f["severity"]) < SEVERITIES.index(was):  # keep the highest severity seen
                 old["severity"] = f["severity"]
+                old["raised_round"] = round_no
+                # "fixed" is judged against the code where the higher severity was found, not the first sighting
+                old["code"] = (code or {}).get(str(f.get("repo")), old.get("code", ""))
                 note = f"severity raised {was} -> {f['severity']} in round {round_no}"
                 if old.get("status") in ("false_positive", "wontfix"):  # the earlier decision was about less
                     note += f"; was triaged {old['status']} at {was}, reopened for a new decision"
@@ -1206,9 +1209,7 @@ def release_problems(t: hq.Task, current: dict[str, str]) -> list[str]:
     else:
         if vf.get("simulated"):
             problems.append("last verify was a dry run (not evidence)")
-        if set(vf.get("code", {})) != repos:
-            problems.append(f"last verify did not cover all repos: {sorted(repos - set(vf.get('code', {})))}")
-        elif vf["code"] != current:
+        if set(vf.get("code", {})) == repos and vf["code"] != current:  # partial coverage: evidence_problems
             problems.append("code changed after the last verify (run `council verify` again)")
         if not vf.get("ok"):
             problems.append(f"last verify failed: {', '.join(vf.get('failed', []))}")

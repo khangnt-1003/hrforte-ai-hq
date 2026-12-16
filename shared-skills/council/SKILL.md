@@ -50,7 +50,7 @@ it reads the state and prints the one next step, so you never guess the stage.
    plus browser QA for `hrforte-web-app` UI changes. NO-TESTS / NOT-RUN rows mean nothing proved the change:
    Gate #2 stays closed for sensitive changes (migration, auth, payroll...) until a test runs or you record
    `- <what> (<repo>): PASS | <how> | <result>` under "Manual Evidence" in `04-impl-log.md` (TODO, pending,
-   FAIL do not count); UI changes need a `- Browser QA: PASS | ...` line. A real verify that fails after
+   FAIL do not count; per label only the newest line counts, so append a new line after re-testing); UI changes need a `- Browser QA: PASS | ...` line. A real verify that fails after
    Gate #2 withdraws the approval.
 6. `council review --author <claude|codex|agy>` -> `05-review.md` + `findings.json`. Fix every CRITICAL,
    `council triage --id R1-2 --status fixed`, verify and review again (a CRITICAL marked fixed on unchanged
