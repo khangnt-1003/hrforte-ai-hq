@@ -160,7 +160,10 @@ Smoke test ngày 2026-12-11: cả 3 CLI đọc đúng `time-tracker-api/package.
   CLI của tác giả, ưu tiên họ khác. Chỉ còn model cùng họ thì vẫn chạy nhưng ghi rõ "weaker independence" trong
   `02-debate.md` / `05-review.md`.
 - Hết sạch model: lệnh dừng với thông báo rõ, prompt đã lưu ở `prompts/` để chạy tay hoặc chạy lại sau.
-- Lệnh: `council models` (vai, chuỗi, ai đang cooldown), `council models --reset`, `council doctor [--live]`
+- Lệnh: `council models` (model thật của từng profile: `--model` của profile, hoặc model mặc định trong cấu hình
+  của CLI; agy không báo model mặc định nên nên ghim bằng `--model`), `council models -t <ID>` (bước nào do model
+  nào làm, kể cả lần fail rồi fallback; ghi trong `tasks/_metrics/model-runs.jsonl` và dòng đầu mỗi log),
+  `council models --reset`, `council doctor [--live]`
   (CLI nào có, `agy usage`, ping thật từng model).
 - Lỗi tạm thời (overloaded, 429, rate limit) chỉ cho model nghỉ 5 phút; hết quota thật mới nghỉ 60 phút. Chỉ phần
   lỗi cuối log được quét, nên một câu trả lời *nói về* quota không bị coi là lỗi.

@@ -23,6 +23,7 @@ from __future__ import annotations
 import concurrent.futures as cf
 import datetime as _dt
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -52,7 +53,8 @@ AGY_READ_ONLY_SETTINGS = {"permissions": {
                                        "gh pr create", "gh pr merge")],
 }}
 # Read-only git subcommands agy may also run as `git -C <repo> <sub>` (models like to name the repo explicitly).
-AGY_GIT_C_READ = ("diff", "log", "show", "status", "grep", "blame", "ls-files", "rev-parse", "merge-base")
+AGY_GIT_C_READ = ("diff", "log", "show", "status", "grep", "blame", "ls-files", "rev-parse", "merge-base",
+                  "branch --show-current")  # not plain `branch`: `git branch -D` deletes
 
 
 def agy_settings(dirs: list[str]) -> dict:
@@ -257,9 +259,43 @@ def looks_like_quota(text: str) -> bool:
     return quota_kind(text) is not None
 
 
+AGY_DEFAULT = "agy default (not reported; pin it with --model)"
+
+
+def model_label(name: str) -> str:
+    """The real model a profile runs: its own --model, else the CLI's configured default. Only the model setting
+    is read from the CLI config files (never tokens)."""
+    try:
+        p = profile(name)
+    except ModelError:
+        return "?"
+    args = list(p.get("args", []))
+    for flag in ("--model", "-m"):
+        if flag in args and args.index(flag) + 1 < len(args):
+            return args[args.index(flag) + 1]
+    home = Path.home()
+    if p["cli"] == "claude":
+        m = os.environ.get("ANTHROPIC_MODEL")
+        if not m:
+            try:
+                m = json.loads(hq.read(home / ".claude" / "settings.json") or "{}").get("model")
+            except (json.JSONDecodeError, AttributeError):
+                m = None
+        return f"{m} (Claude Code default)" if m else "Claude Code default"
+    if p["cli"] == "codex":
+        cfg = hq.read(Path(os.environ.get("CODEX_HOME", home / ".codex")) / "config.toml")
+        m = re.search(r'^\s*model\s*=\s*"([^"]+)"', cfg, re.M)
+        e = re.search(r'^\s*model_reasoning_effort\s*=\s*"([^"]+)"', cfg, re.M)
+        return (m.group(1) + (f" ({e.group(1)})" if e else "")) if m else "Codex default"
+    if p["cli"] == "agy":
+        return AGY_DEFAULT
+    return "?"
+
+
 def record(task_id: str, tag: str, name: str, outcome: str, secs: int, note: str = "") -> None:
-    line = json.dumps({"at": hq.now(), "task": task_id, "tag": tag, "profile": name, "family": family(name),
-                       "outcome": outcome, "secs": secs, "note": note[:200], "dry_run": DRY_RUN})
+    line = json.dumps({"at": hq.now(), "task": task_id, "tag": tag, "profile": name, "model": model_label(name),
+                       "family": family(name), "outcome": outcome, "secs": secs, "note": note[:200],
+                       "dry_run": DRY_RUN})
     with _lock:
         f = hq.tasks_root() / "_metrics" / "model-runs.jsonl"
         f.parent.mkdir(parents=True, exist_ok=True)
@@ -303,7 +339,8 @@ def invoke(name: str, prompt: str, task: hq.Task, tag: str, timeout_s: int) -> s
     finally:
         done.set()
     secs = int(time.time() - started)
-    hq.write(log_file, f"$ {' '.join(shlex.quote(a) for a in argv)}\nexit={rc} elapsed={secs}s\n\n{raw}")
+    hq.write(log_file, f"model: {name} = {model_label(name)}\n$ {' '.join(shlex.quote(a) for a in argv)}\n"
+                       f"exit={rc} elapsed={secs}s\n\n{raw}")
     hq.write(out_file, text)
     print(f"exit={rc} {secs}s", file=sys.stderr)
     if rc != 0 or len(text.strip()) < 20:

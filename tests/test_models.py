@@ -118,12 +118,28 @@ class QuotaFallback(FakeWorld):
         self.assertNotEqual(used, "claude")
         self.assertIn("claude", models.cooldowns())
 
+    def test_model_label_names_the_real_model(self):
+        self.assertEqual(models.model_label("agy-claude"), "claude-opus-5-5-high")
+        self.assertEqual(models.model_label("agy"), models.AGY_DEFAULT)
+        with mock.patch.dict(os.environ, {"ANTHROPIC_MODEL": "claude-test", "CODEX_HOME": str(self.ws)}):
+            (self.ws / "config.toml").write_text('model = "gpt-test"\nmodel_reasoning_effort = "high"\n')
+            self.assertTrue(models.model_label("claude").startswith("claude-test"))
+            self.assertEqual(models.model_label("codex"), "gpt-test (high)")
+        self.start("CU-92")
+        models.invoke("agy-claude", "p", hq.Task("CU-92"), "probe", 60)
+        rows = [json.loads(x) for x in hq.read(hq.tasks_root() / "_metrics" / "model-runs.jsonl").splitlines()]
+        self.assertEqual(rows[-1]["model"], "claude-opus-5-5-high")
+        rc, out = run("models", "-t", "CU-92")
+        self.assertIn("claude-opus-5-5-high", out)
+
     def test_agy_may_run_read_only_git_dash_c_on_task_repos_only(self):
         (self.ws / "p.md").write_text("x")
         argv, _, _ = models.model_cmd("agy", self.ws / "p.md", self.ws / "o.md", self.ws / "task", [self.repo])
         allow = json.loads(argv[argv.index("--settings") + 1])["permissions"]["allow"]
         self.assertIn(f"command(git -C {self.repo} status)", allow)
-        self.assertFalse([a for a in allow if "-C" in a and any(w in a for w in ("push", "commit", "branch", "checkout"))])
+        self.assertIn(f"command(git -C {self.repo} branch --show-current)", allow)
+        self.assertNotIn(f"command(git -C {self.repo} branch)", allow)
+        self.assertFalse([a for a in allow if "-C" in a and any(w in a for w in ("push", "commit", "checkout", "branch)"))])
         deny = json.loads(argv[argv.index("--settings") + 1])["permissions"]["deny"]
         self.assertIn("command(git push)", deny)
         self.start(lane="S")

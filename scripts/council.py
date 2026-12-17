@@ -147,7 +147,10 @@ def access_block(task: hq.Task) -> str:
             lines.append(f"- {name}: MISSING at {p}")
             continue
         skills = installed_skills(p)
-        lines.append(f"- {name}: {p} (branch {hq.current_branch(p) or '?'})")
+        head = hq.git(p, "log", "-1", "--format=%h %s")[:100]
+        dirty = len(hq.git(p, "status", "--porcelain").splitlines())
+        lines.append(f"- {name}: {p} (branch {hq.current_branch(p) or '?'}, HEAD {head or '?'}, "
+                     f"{dirty} uncommitted file(s); no need to run git status/branch/log to learn this)")
         picked = route_skills(skills, f"{task.meta.get('title', '')}\n{hq.read(task.path('00-brief.md'))}")
         for n in picked:
             lines.append(f"    - most relevant skill `{n}`: {skills[n][:180]} (read .agents/skills/{n}/SKILL.md)")
@@ -1401,19 +1404,44 @@ def cmd_models(a) -> None:
     if a.reset:
         models.clear_cooldowns()
         print("Cooldowns cleared.")
+    if a.task_id:
+        return task_models(a.task_id)
     st = models.settings()
     cds = models.cooldowns()
-    print(f"{'PROFILE':<12} {'CLI':<7} {'FAMILY':<10} {'STATUS':<10} DETAIL")
+    print(f"{'PROFILE':<12} {'CLI':<7} {'STATUS':<9} MODEL")
     for name, p in st["profiles"].items():
         installed = hq.has_cli(p["cli"])
         status = "cooldown" if name in cds else ("ready" if installed else "missing")
-        detail = cds[name]["until"] + " " + cds[name]["reason"] if name in cds else " ".join(p.get("args", []))
-        print(f"{name:<12} {p['cli']:<7} {p['family']:<10} {status:<10} {detail}")
+        print(f"{name:<12} {p['cli']:<7} {status:<9} {models.model_label(name)}")
+        if name in cds:
+            print(f"{'':<30}cooling down until {cds[name]['until']}: {cds[name]['reason'][:90]}")
     print("\nRole chains (first ready profile wins; quota error -> cooldown "
           f"{st['cooldown_minutes']} min -> next):")
     for role_name, chain in st["roles"].items():
         print(f"  {role_name:<10} {' -> '.join(chain)}")
     print(f"  {'reviewers':<10} {' -> '.join(st['reviewers'])}  (never the author's CLI; other family first)")
+
+
+def task_models(task_id: str) -> None:
+    """Which profile/model did each step of one task (from tasks/_metrics/model-runs.jsonl)."""
+    f = hq.tasks_root() / "_metrics" / "model-runs.jsonl"
+    rows = []
+    for line in hq.read(f).splitlines():
+        try:
+            d = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if d.get("task") == task_id and not d.get("dry_run"):
+            rows.append(d)
+    if not rows:
+        print(f"No real model call logged for {task_id} yet.")
+        return
+    print(f"{'AT':<20} {'STEP':<18} {'PROFILE':<11} {'RESULT':<12} {'TIME':>6}  MODEL")
+    for d in rows:
+        print(f"{d.get('at', ''):<20} {d.get('tag', ''):<18} {d.get('profile', ''):<11} {d.get('outcome', ''):<12} "
+              f"{str(d.get('secs', '')) + 's':>6}  {d.get('model', '-')}")
+    print("\nRESULT ok = this model's answer was used; error / quota / timeout = skipped, the next model in the "
+          "chain took over.")
 
 
 def cmd_doctor(a) -> None:
@@ -1652,6 +1680,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser("models", help="who does what, fallbacks and quota cooldowns")
     p.add_argument("--reset", action="store_true", help="clear all quota cooldowns")
+    p.add_argument("--task-id", "-t", help="show which model did each step of this task")
     p.set_defaults(fn=cmd_models)
 
     p = sub.add_parser("doctor", help="check CLIs and quota (--live pings every model)")

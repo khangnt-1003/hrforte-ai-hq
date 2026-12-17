@@ -73,7 +73,8 @@ council approve -t CU-86eq12345 --gate release    # HUMAN GATE 2
 council close  -t CU-86eq12345         # sau khi điền 07-retro.md
 council status                         # mọi task, stage, gate, CRITICAL đang mở
 council stats                          # model nào bắt bug thật (precision theo triage)
-council models                         # vai trò, chuỗi fallback, model nào đang hết quota (cooldown)
+council models                         # model thật của từng profile, chuỗi fallback, ai đang cooldown
+council models -t <ID>                 # model nào đã làm bước nào của một task (cả lần fail/fallback)
 council doctor --live                  # ping thật từng model + agy usage
 council metrics --days 30 --write      # báo cáo hiệu quả (task, reviewer, model, skill, guard) + gợi ý
 ```
